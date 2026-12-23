@@ -1,0 +1,15 @@
+# Build and generated artifacts
+build/
+results/
+*.o
+*.a
+*.so
+*.out
+.cache/
+
+# Pre-existing contest assets (large binaries / datasets)
+Problem B_evaluator_0719
+CADContest_2022_Problem_B_20220420.pdf
+Problem B_QA_0905.md
+testcase/
+reference_result/
