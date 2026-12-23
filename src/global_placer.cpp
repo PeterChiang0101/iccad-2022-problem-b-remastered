@@ -19,8 +19,8 @@ int chooseBinDim(int32_t num_insts, int override_dim) {
     if (override_dim > 0) return override_dim;
     if (num_insts <= 512) return 32;
     if (num_insts <= 6000) return 64;
-    if (num_insts <= 60000) return 128;
-    return 256;
+    if (num_insts <= 60000) return 256;
+    return 512;
 }
 
 struct InstToPinMap {
@@ -330,10 +330,9 @@ GlobalPlacementState runStage1True3D(const Design& design,
     const double f_min = std::max(0.0, 1.0 - max_area_bot / std::max(1e-18, sum_all_bot));
     double f_init = 0.5 * (f_min + f_max);
     if (sum_all_top < sum_all_bot * 0.99) {
-        // Favor smaller-cell TopDie within feasible window
-        f_init = f_min + 0.80 * (f_max - f_min);
+        f_init = f_min + std::clamp(params.f_bias, 0.0, 1.0) * (f_max - f_min);
     } else if (sum_all_bot < sum_all_top * 0.99) {
-        f_init = f_min + 0.20 * (f_max - f_min);
+        f_init = f_min + (1.0 - std::clamp(params.f_bias, 0.0, 1.0)) * (f_max - f_min);
     }
     f_init = std::clamp(f_init, 0.05, 0.95);
 
@@ -392,10 +391,32 @@ GlobalPlacementState runStage1True3D(const Design& design,
     std::uniform_real_distribution<double> u_unit(0.0, 1.0);
 
     std::vector<double> x(total_objs), y(total_objs), z(N);
+    if (params.pin_density_z_init) {
+        std::vector<double> pd(N);
+        for (int32_t i = 0; i < N; ++i) {
+            const double deg = std::max(1.0, static_cast<double>(design.inst_net_start[i + 1] - design.inst_net_start[i]));
+            pd[i] = deg / std::max(1e-18, a_top[i]);
+        }
+        std::vector<int32_t> ord(N);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return pd[a] > pd[b]; });
+        double cum_top = 0.0;
+        for (int32_t idx : ord) {
+            if (cum_top + a_top[idx] <= max_area_top * 0.99) {
+                z[idx] = std::clamp(0.85 + u_small(rng), 0.70, 0.95);
+                cum_top += a_top[idx];
+            } else {
+                z[idx] = std::clamp(0.15 + u_small(rng), 0.05, 0.30);
+            }
+        }
+    } else {
+        for (int32_t i = 0; i < N; ++i) {
+            z[i] = std::clamp(f_init + u_small(rng), 0.01, 0.99);
+        }
+    }
     for (int32_t i = 0; i < N; ++i) {
         x[i] = std::clamp(0.5 * W + u_small(rng) * W, 0.5 * w_bot[i], W - 0.5 * w_bot[i]);
         y[i] = std::clamp(0.5 * H + u_small(rng) * H, 0.5 * h_bot[i], H - 0.5 * h_bot[i]);
-        z[i] = std::clamp(f_init + u_small(rng), 0.01, 0.99);
     }
     for (int32_t k = 0; k < NT; ++k) {
         x[N + k] = f_hwt + u_unit(rng) * std::max(0.0, W - 2.0 * f_hwt);
@@ -526,7 +547,7 @@ GlobalPlacementState runStage1True3D(const Design& design,
             wl_gz[i] = sz;
         }
 
-        // 2. Build top & bottom density maps in parallel
+        // 2a. Build REAL-cell-only top & bottom density maps to compute exact real overflow
 #pragma omp parallel
         {
             const int tid = omp_get_thread_num();
@@ -549,18 +570,6 @@ GlobalPlacementState runStage1True3D(const Design& design,
                                     nx, ny, inv_bw, inv_bh, bw, bh, rb.data());
                 }
             }
-#pragma omp for schedule(static)
-            for (int32_t k = 0; k < NT; ++k) {
-                addBoxToDensity(cx[N + k], cy[N + k], f_hwt, f_hht,
-                                f_sct * inv_bin_area,
-                                nx, ny, inv_bw, inv_bh, bw, bh, rt.data());
-            }
-#pragma omp for schedule(static)
-            for (int32_t k = 0; k < NB; ++k) {
-                addBoxToDensity(cx[N + NT + k], cy[N + NT + k], f_hwb, f_hhb,
-                                f_scb * inv_bin_area,
-                                nx, ny, inv_bw, inv_bh, bw, bh, rb.data());
-            }
         }
 
         double ovf_top_area = 0.0, ovf_bot_area = 0.0;
@@ -577,7 +586,6 @@ GlobalPlacementState runStage1True3D(const Design& design,
             if (st > target_den) ovf_top_area += (st - target_den) * bin_area;
             if (sb > target_den) ovf_bot_area += (sb - target_den) * bin_area;
         }
-        // Compute real-cell-only overflow for accurate stopping criterion
         double real_top_area = 0.0, real_bot_area = 0.0;
         for (int32_t i = 0; i < N; ++i) {
             real_top_area += cz[i] * a_top[i];
@@ -585,6 +593,40 @@ GlobalPlacementState runStage1True3D(const Design& design,
         }
         cur_ovf_top = ovf_top_area / std::max(1e-12, real_top_area);
         cur_ovf_bot = ovf_bot_area / std::max(1e-12, real_bot_area);
+
+        // 2b. Add filler cells to density maps for Poisson solver
+        if (NT > 0 || NB > 0) {
+#pragma omp parallel
+            {
+                const int tid = omp_get_thread_num();
+                auto& rt = rho_top_tls[tid];
+                auto& rb = rho_bot_tls[tid];
+                std::fill(rt.begin(), rt.end(), 0.0);
+                std::fill(rb.begin(), rb.end(), 0.0);
+#pragma omp for schedule(static)
+                for (int32_t k = 0; k < NT; ++k) {
+                    addBoxToDensity(cx[N + k], cy[N + k], f_hwt, f_hht,
+                                    f_sct * inv_bin_area,
+                                    nx, ny, inv_bw, inv_bh, bw, bh, rt.data());
+                }
+#pragma omp for schedule(static)
+                for (int32_t k = 0; k < NB; ++k) {
+                    addBoxToDensity(cx[N + NT + k], cy[N + NT + k], f_hwb, f_hhb,
+                                    f_scb * inv_bin_area,
+                                    nx, ny, inv_bw, inv_bh, bw, bh, rb.data());
+                }
+            }
+#pragma omp parallel for schedule(static)
+            for (size_t b = 0; b < n_bins; ++b) {
+                double st = 0.0, sb = 0.0;
+                for (int t = 0; t < n_threads; ++t) {
+                    st += rho_top_tls[t][b];
+                    sb += rho_bot_tls[t][b];
+                }
+                rho_top[b] += st;
+                rho_bot[b] += sb;
+            }
+        }
 
         // 3. Solve 2D Poisson equations for both dies
         field_top.solve(rho_top, ex_top, ey_top, &phi_top);
@@ -639,8 +681,10 @@ GlobalPlacementState runStage1True3D(const Design& design,
             lam = lambda_den;
         }
 
-        // 5. Combine + diagonal preconditioning
-        const double z_bin_w = params.z_bin_weight;
+        // 5. Combine + diagonal preconditioning (ramp z binarity smoothly once ovf < 0.35)
+        const double ovf_now = std::max(cur_ovf_top, cur_ovf_bot);
+        const double bin_ramp = std::clamp((0.35 - ovf_now) / 0.25, 0.0, 1.0);
+        const double z_bin_w = params.z_bin_weight * bin_ramp;
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double avg_a = cz[i] * a_top[i] + (1.0 - cz[i]) * a_bot[i];
@@ -655,13 +699,13 @@ GlobalPlacementState runStage1True3D(const Design& design,
         }
 #pragma omp parallel for schedule(static) if (NT + NB > 1000)
         for (int32_t k = 0; k < NT; ++k) {
-            const double pre = 1.0 / std::max(1.0, lam * f_at * 4.0);
+            const double pre = 1.0 / std::max(1e-6, lam * f_at * 4.0);
             out_gx[N + k] = (lam * den_gx[N + k]) * pre;
             out_gy[N + k] = (lam * den_gy[N + k]) * pre;
         }
 #pragma omp parallel for schedule(static) if (NT + NB > 1000)
         for (int32_t k = 0; k < NB; ++k) {
-            const double pre = 1.0 / std::max(1.0, lam * f_ab * 4.0);
+            const double pre = 1.0 / std::max(1e-6, lam * f_ab * 4.0);
             out_gx[N + NT + k] = (lam * den_gx[N + NT + k]) * pre;
             out_gy[N + NT + k] = (lam * den_gy[N + NT + k]) * pre;
         }
@@ -695,26 +739,22 @@ GlobalPlacementState runStage1True3D(const Design& design,
 
         evalGrad(vx, vy, vz, lambda_den, false, gx, gy, gz);
 
-        // Estimate Lipschitz step size from (v - v_prev) and (g - g_prev)
+        // Estimate Lipschitz step size from real cells
         double dv2 = 0.0, dg2 = 0.0;
-#pragma omp parallel for reduction(+ : dv2, dg2) schedule(static) if (total_objs > 2000)
-        for (int32_t i = 0; i < total_objs; ++i) {
+#pragma omp parallel for reduction(+ : dv2, dg2) schedule(static) if (N > 2000)
+        for (int32_t i = 0; i < N; ++i) {
             const double dx = vx[i] - x_prev[i];
             const double dy = vy[i] - y_prev[i];
+            const double dz = vz[i] - z_prev[i];
             const double dgx = gx[i] - gx_prev[i];
             const double dgy = gy[i] - gy_prev[i];
-            dv2 += dx * dx + dy * dy;
-            dg2 += dgx * dgx + dgy * dgy;
-        }
-        for (int32_t i = 0; i < N; ++i) {
-            const double dz = vz[i] - z_prev[i];
             const double dgz = gz[i] - gz_prev[i];
-            dv2 += dz * dz;
-            dg2 += dgz * dgz;
+            dv2 += dx * dx + dy * dy + dz * dz;
+            dg2 += dgx * dgx + dgy * dgy + dgz * dgz;
         }
         if (dv2 > 1e-24 && dg2 > 1e-24) {
             double lip_step = std::sqrt(dv2 / dg2);
-            step_size = std::clamp(lip_step, 1e-5, 0.05);
+            step_size = std::clamp(lip_step, 1e-4, 0.04);
         }
 
         // Nesterov update
@@ -742,6 +782,7 @@ GlobalPlacementState runStage1True3D(const Design& design,
             z_next[i] = vz[i] + dz;
         }
         clampCoords(x_next, y_next, z_next);
+        ak = ak_next;
 
         // Save previous reference point & gradients for next Lipschitz estimate
         x_prev = vx; y_prev = vy; z_prev = vz;
@@ -761,7 +802,6 @@ GlobalPlacementState runStage1True3D(const Design& design,
         x.swap(x_next);
         y.swap(y_next);
         z.swap(z_next);
-        ak = ak_next;
 
         // Adaptive density weight multiplier (ePlace formula)
         const double dhpwl = cur_hpwl - prev_hpwl;
@@ -939,13 +979,21 @@ void runStage2BiDie(const Design& design,
         wl_precond[i] = std::max(1.0, static_cast<double>(inst_to_pin.start[i + 1] - inst_to_pin.start[i]));
     }
 
-    // Warm-start cells from Stage 1 state
+    // Initialize cells: fresh from die center OR warm-start from Stage 1
     std::mt19937 rng(params.seed + 1337);
     std::uniform_real_distribution<double> u_unit(0.0, 1.0);
+    std::uniform_real_distribution<double> u_small(-0.01, 0.01);
     std::vector<double> x(total_objs), y(total_objs);
-    for (int32_t i = 0; i < N; ++i) {
-        x[i] = std::clamp((state.x[i] - design.die_lx) * S, 0.5 * cw[i], W - 0.5 * cw[i]);
-        y[i] = std::clamp((state.y[i] - design.die_ly) * S, 0.5 * ch[i], H - 0.5 * ch[i]);
+    if (params.stage2_fresh_start || static_cast<int32_t>(state.x.size()) != N) {
+        for (int32_t i = 0; i < N; ++i) {
+            x[i] = std::clamp(0.5 * W + u_small(rng) * W, 0.5 * cw[i], W - 0.5 * cw[i]);
+            y[i] = std::clamp(0.5 * H + u_small(rng) * H, 0.5 * ch[i], H - 0.5 * ch[i]);
+        }
+    } else {
+        for (int32_t i = 0; i < N; ++i) {
+            x[i] = std::clamp((state.x[i] - design.die_lx) * S, 0.5 * cw[i], W - 0.5 * cw[i]);
+            y[i] = std::clamp((state.y[i] - design.die_ly) * S, 0.5 * ch[i], H - 0.5 * ch[i]);
+        }
     }
     // Initialize crossing terminals at midpoint of top & bottom net pin centroids
     for (int32_t c = 0; c < C; ++c) {
@@ -1129,7 +1177,7 @@ void runStage2BiDie(const Design& design,
             wl_gy[i] = sy;
         }
 
-        // 2. Build Top, Bottom, and Terminal density maps
+        // 2a. Build REAL-only Top, Bottom, and Terminal density maps for exact real overflow
 #pragma omp parallel
         {
             const int tid = omp_get_thread_num();
@@ -1148,27 +1196,12 @@ void runStage2BiDie(const Design& design,
                 addBoxToDensity(cx[i], cy[i], chw[i], chh[i], csc[i] * inv_bin_area,
                                 nx, ny, inv_bw, inv_bh, bw, bh, dst);
             }
-#pragma omp for schedule(static)
-            for (int32_t k = 0; k < NT; ++k) {
-                addBoxToDensity(cx[off_ftop + k], cy[off_ftop + k], ft_hw, ft_hh,
-                                ft_sc * inv_bin_area, nx, ny, inv_bw, inv_bh, bw, bh, rt.data());
-            }
-#pragma omp for schedule(static)
-            for (int32_t k = 0; k < NB; ++k) {
-                addBoxToDensity(cx[off_fbot + k], cy[off_fbot + k], fb_hw, fb_hh,
-                                fb_sc * inv_bin_area, nx, ny, inv_bw, inv_bh, bw, bh, rb.data());
-            }
             if (use_term_field) {
                 auto& rm = rho_term_tls[tid];
 #pragma omp for schedule(static)
                 for (int32_t c = 0; c < C; ++c) {
                     addBoxToDensity(cx[off_term + c], cy[off_term + c], t_hw, t_hh,
                                     t_sc * inv_bin_area, nx, ny, inv_bw, inv_bh, bw, bh, rm.data());
-                }
-#pragma omp for schedule(static)
-                for (int32_t k = 0; k < NF; ++k) {
-                    addBoxToDensity(cx[off_fterm + k], cy[off_fterm + k], fm_hw, fm_hh,
-                                    fm_sc * inv_bin_area, nx, ny, inv_bw, inv_bh, bw, bh, rm.data());
                 }
             }
         }
@@ -1195,6 +1228,52 @@ void runStage2BiDie(const Design& design,
         cur_ovf_top  = ovf_t / std::max(1e-12, real_area_top);
         cur_ovf_bot  = ovf_b / std::max(1e-12, real_area_bot);
         cur_ovf_term = use_term_field ? (ovf_m / std::max(1e-12, real_term_area)) : 0.0;
+
+        // 2b. Add fillers into density maps for Poisson solver
+        if (NT > 0 || NB > 0 || NF > 0) {
+#pragma omp parallel
+            {
+                const int tid = omp_get_thread_num();
+                auto& rt = rho_top_tls[tid];
+                auto& rb = rho_bot_tls[tid];
+                std::fill(rt.begin(), rt.end(), 0.0);
+                std::fill(rb.begin(), rb.end(), 0.0);
+                if (use_term_field) {
+                    auto& rm = rho_term_tls[tid];
+                    std::fill(rm.begin(), rm.end(), 0.0);
+                }
+#pragma omp for schedule(static)
+                for (int32_t k = 0; k < NT; ++k) {
+                    addBoxToDensity(cx[off_ftop + k], cy[off_ftop + k], ft_hw, ft_hh,
+                                    ft_sc * inv_bin_area, nx, ny, inv_bw, inv_bh, bw, bh, rt.data());
+                }
+#pragma omp for schedule(static)
+                for (int32_t k = 0; k < NB; ++k) {
+                    addBoxToDensity(cx[off_fbot + k], cy[off_fbot + k], fb_hw, fb_hh,
+                                    fb_sc * inv_bin_area, nx, ny, inv_bw, inv_bh, bw, bh, rb.data());
+                }
+                if (use_term_field) {
+                    auto& rm = rho_term_tls[tid];
+#pragma omp for schedule(static)
+                    for (int32_t k = 0; k < NF; ++k) {
+                        addBoxToDensity(cx[off_fterm + k], cy[off_fterm + k], fm_hw, fm_hh,
+                                        fm_sc * inv_bin_area, nx, ny, inv_bw, inv_bh, bw, bh, rm.data());
+                    }
+                }
+            }
+#pragma omp parallel for schedule(static)
+            for (size_t b = 0; b < n_bins; ++b) {
+                double st = 0.0, sb = 0.0, sm = 0.0;
+                for (int t = 0; t < n_threads; ++t) {
+                    st += rho_top_tls[t][b];
+                    sb += rho_bot_tls[t][b];
+                    if (use_term_field) sm += rho_term_tls[t][b];
+                }
+                rho_top[b] += st;
+                rho_bot[b] += sb;
+                if (use_term_field) rho_term[b] += sm;
+            }
+        }
 
         // 3. Solve 2D Poisson fields
         field_top.solve(rho_top, ex_top, ey_top, nullptr);
@@ -1275,8 +1354,8 @@ void runStage2BiDie(const Design& design,
                 wm += std::abs(wl_gx[off_term + c]) + std::abs(wl_gy[off_term + c]);
                 dm += std::abs(den_gx[off_term + c]) + std::abs(den_gy[off_term + c]);
             }
-            // Start gentle since we are warm-starting from Stage 1
-            const double r0 = params.init_den_ratio * 20.0;
+            // Calibrate initial density weight (tiny for fresh-start, moderate for warm-start)
+            const double r0 = params.stage2_fresh_start ? params.init_den_ratio : params.stage2_warm_den;
             lam_top  = r0 * wt / std::max(1e-18, dt);
             lam_bot  = r0 * wb / std::max(1e-18, db);
             lam_term = use_term_field ? (params.term_den_scale * r0 * wm / std::max(1e-18, dm)) : 0.0;
@@ -1298,20 +1377,20 @@ void runStage2BiDie(const Design& design,
         }
 #pragma omp parallel for schedule(static) if (NT > 1000)
         for (int32_t k = 0; k < NT; ++k) {
-            const double pre = 1.0 / std::max(1.0, lam_top * ft_a * 4.0);
+            const double pre = 1.0 / std::max(1e-6, lam_top * ft_a * 4.0);
             out_gx[off_ftop + k] = (lam_top * den_gx[off_ftop + k]) * pre;
             out_gy[off_ftop + k] = (lam_top * den_gy[off_ftop + k]) * pre;
         }
 #pragma omp parallel for schedule(static) if (NB > 1000)
         for (int32_t k = 0; k < NB; ++k) {
-            const double pre = 1.0 / std::max(1.0, lam_bot * fb_a * 4.0);
+            const double pre = 1.0 / std::max(1e-6, lam_bot * fb_a * 4.0);
             out_gx[off_fbot + k] = (lam_bot * den_gx[off_fbot + k]) * pre;
             out_gy[off_fbot + k] = (lam_bot * den_gy[off_fbot + k]) * pre;
         }
         if (use_term_field) {
 #pragma omp parallel for schedule(static) if (NF > 1000)
             for (int32_t k = 0; k < NF; ++k) {
-                const double pre = 1.0 / std::max(1.0, lam_term * fm_a * 4.0);
+                const double pre = 1.0 / std::max(1e-6, lam_term * fm_a * 4.0);
                 out_gx[off_fterm + k] = (lam_term * den_gx[off_fterm + k]) * pre;
                 out_gy[off_fterm + k] = (lam_term * den_gy[off_fterm + k]) * pre;
             }
@@ -1347,8 +1426,8 @@ void runStage2BiDie(const Design& design,
         evalGrad(vx, vy, false, gx, gy);
 
         double dv2 = 0.0, dg2 = 0.0;
-#pragma omp parallel for reduction(+ : dv2, dg2) schedule(static) if (total_objs > 2000)
-        for (int32_t i = 0; i < total_objs; ++i) {
+#pragma omp parallel for reduction(+ : dv2, dg2) schedule(static) if (N + C > 2000)
+        for (int32_t i = 0; i < N + C; ++i) {
             const double dx = vx[i] - x_prev[i];
             const double dy = vy[i] - y_prev[i];
             const double dgx = gx[i] - gx_prev[i];
@@ -1357,14 +1436,14 @@ void runStage2BiDie(const Design& design,
             dg2 += dgx * dgx + dgy * dgy;
         }
         if (dv2 > 1e-24 && dg2 > 1e-24) {
-            step_size = std::clamp(std::sqrt(dv2 / dg2), 1e-5, 0.04);
+            step_size = std::clamp(std::sqrt(dv2 / dg2), 1e-4, 0.035);
         }
 
         const double ak_next = 0.5 * (1.0 + std::sqrt(1.0 + 4.0 * ak * ak));
         const double beta = (ak - 1.0) / ak_next;
 
         std::vector<double> x_next(total_objs), y_next(total_objs);
-        const double max_disp = 0.02;
+        const double max_disp = 0.020;
 #pragma omp parallel for schedule(static) if (total_objs > 2000)
         for (int32_t i = 0; i < total_objs; ++i) {
             double dx = -step_size * gx[i];
@@ -1379,6 +1458,7 @@ void runStage2BiDie(const Design& design,
             y_next[i] = vy[i] + dy;
         }
         clampAll(x_next, y_next);
+        ak = ak_next;
 
         x_prev = vx; y_prev = vy;
         gx_prev = gx; gy_prev = gy;
@@ -1392,14 +1472,13 @@ void runStage2BiDie(const Design& design,
 
         x.swap(x_next);
         y.swap(y_next);
-        ak = ak_next;
 
         // Per-layer density weight update
         const double dhpwl = cur_hpwl - prev_hpwl;
-        double mu_base = std::clamp(std::pow(1.05, 1.0 - dhpwl / ref_dhpwl), 1.01, 1.06);
-        if (cur_ovf_top > params.stop_overflow * 0.8) lam_top *= mu_base;
-        if (cur_ovf_bot > params.stop_overflow * 0.8) lam_bot *= mu_base;
-        if (use_term_field && cur_ovf_term > 0.05) lam_term *= mu_base;
+        double mu_base = std::clamp(std::pow(1.045, 1.0 - dhpwl / ref_dhpwl), 1.01, 1.055);
+        if (cur_ovf_top > params.stop_overflow * 0.85) lam_top *= mu_base;
+        if (cur_ovf_bot > params.stop_overflow * 0.85) lam_bot *= mu_base;
+        if (use_term_field && cur_ovf_term > 0.08) lam_term *= mu_base;
         prev_hpwl = cur_hpwl;
 
         if (params.verbose && (iter % 50 == 0 || iter == 1)) {
@@ -1407,7 +1486,7 @@ void runStage2BiDie(const Design& design,
                         iter, cur_hpwl, cur_ovf_top, cur_ovf_bot, cur_ovf_term, step_size);
         }
 
-        if (iter >= 50 && cur_ovf_top < params.stop_overflow && cur_ovf_bot < params.stop_overflow) {
+        if (iter >= 35 && cur_ovf_top < params.stop_overflow && cur_ovf_bot < params.stop_overflow) {
             if (params.verbose) {
                 std::printf("  [Stage2-2D] converged at iter=%d HPWL=%.0f ovf=(top:%.3f bot:%.3f term:%.3f)\n",
                             iter, cur_hpwl, cur_ovf_top, cur_ovf_bot, cur_ovf_term);

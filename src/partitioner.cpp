@@ -163,6 +163,78 @@ std::vector<Die> discretizePartition(const Design& design,
     return die;
 }
 
+std::vector<Die> pinDensityPartition(const Design& design,
+                                     double top_fill_frac,
+                                     double deg_exponent,
+                                     bool verbose) {
+    const int32_t N = design.numInsts();
+
+    Area sum_top = 0, sum_bot = 0;
+    for (int32_t i = 0; i < N; ++i) {
+        sum_top += design.cellArea(i, Die::Top);
+        sum_bot += design.cellArea(i, Die::Bottom);
+    }
+    // Prefer putting high-pin-density cells on the die with smaller cell areas
+    const bool prefer_top = (sum_top <= sum_bot);
+    const Die primary = prefer_top ? Die::Top : Die::Bottom;
+    const Die secondary = otherDie(primary);
+
+    std::vector<double> score(N, 0.0);
+    for (int32_t i = 0; i < N; ++i) {
+        const double deg = std::max(1.0, static_cast<double>(design.inst_net_start[i + 1] - design.inst_net_start[i]));
+        const double a_pri = static_cast<double>(design.cellArea(i, primary));
+        score[i] = std::pow(deg, deg_exponent) / std::max(1.0, a_pri);
+    }
+
+    std::vector<int32_t> order(N);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        if (score[a] != score[b]) return score[a] > score[b];
+        return a < b;
+    });
+
+    std::vector<Die> die(N, secondary);
+    Area pri_area = 0;
+    Area sec_area = (secondary == Die::Top) ? sum_top : sum_bot;
+    const Area max_pri = design.maxArea(primary);
+    const Area max_sec = design.maxArea(secondary);
+    const Area target_pri = static_cast<Area>(static_cast<double>(max_pri) * std::clamp(top_fill_frac, 0.5, 1.0));
+
+    for (int32_t i : order) {
+        const Area ap = design.cellArea(i, primary);
+        const Area as = design.cellArea(i, secondary);
+        if ((sec_area > max_sec || pri_area + ap <= target_pri) && pri_area + ap <= max_pri) {
+            die[i] = primary;
+            pri_area += ap;
+            sec_area -= as;
+        }
+    }
+
+    // Feasibility repair if secondary die still overflows (ratio-aware)
+    if (sec_area > max_sec) {
+        GlobalPlacementState dummy;
+        dummy.z.resize(N);
+        for (int32_t i = 0; i < N; ++i) {
+            dummy.z[i] = (die[i] == Die::Top) ? 0.9 : 0.1;
+        }
+        return discretizePartition(design, dummy, verbose);
+    }
+
+    if (verbose) {
+        const Area ta = (primary == Die::Top) ? pri_area : sec_area;
+        const Area ba = (primary == Die::Bottom) ? pri_area : sec_area;
+        int32_t nt = 0, nb = 0;
+        for (int32_t i = 0; i < N; ++i) {
+            if (die[i] == Die::Top) ++nt; else ++nb;
+        }
+        const double die_a = static_cast<double>(design.dieArea());
+        std::printf("  [PinDenPart] Top=%d (%.2f%%/%d%%), Bot=%d (%.2f%%/%d%%)\n",
+                    nt, 100.0 * ta / die_a, design.max_util[1],
+                    nb, 100.0 * ba / die_a, design.max_util[0]);
+    }
+    return die;
+}
+
 void refinePartitionGeometryAware(const Design& design,
                                   const GlobalPlacementState& state,
                                   std::vector<Die>& inst_die,
@@ -363,7 +435,7 @@ void refinePartitionGeometryAware(const Design& design,
 
     // Penalty weights calibrated to physical wirelength scale
     const double term_pitch = 0.5 * (design.termPitchX() + design.termPitchY());
-    const double base_cut_w = (params.cut_penalty_w > 0.0) ? params.cut_penalty_w : (0.35 * term_pitch);
+    const double base_cut_w = (params.cut_penalty_w > 0.0) ? params.cut_penalty_w : (0.10 * term_pitch);
     const double avg_cell_w = std::sqrt(static_cast<double>(design.dieArea()) / std::max(1, N));
     const double den_w = (params.local_den_w > 0.0) ? params.local_den_w : (2.0 * avg_cell_w * B);
     const double bin_cap_ratio = 0.96;

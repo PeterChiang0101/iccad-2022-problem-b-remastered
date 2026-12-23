@@ -455,6 +455,186 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
 }
 
 // ---------------------------------------------------------------------------
+// Component 2B: Heterogeneous-Width Local Row Re-Insertion (with minimal ripple shift)
+// ---------------------------------------------------------------------------
+void runRowReinsertPass(const Design& design, Die die, Placement& pl,
+                        DieRowIndex& ridx, std::mt19937& rng) {
+    const int32_t N = design.numInsts();
+    std::vector<int32_t> cells;
+    cells.reserve(N);
+    for (int32_t i = 0; i < N; ++i) {
+        if (pl.inst_die[i] == die) cells.push_back(i);
+    }
+    std::shuffle(cells.begin(), cells.end(), rng);
+
+    std::vector<Coord> row_used(ridx.R, 0);
+    for (int32_t r = 0; r < ridx.R; ++r) {
+        Coord s = 0;
+        for (int32_t cid : ridx.rows[r]) s += design.cellW(cid, die);
+        row_used[r] = s;
+    }
+    const Coord row_len = ridx.end_x - ridx.start_x;
+
+    std::vector<ExtNetBox> ext_boxes;
+    std::vector<Coord> xs, ys;
+    std::vector<int32_t> net_stamp(design.numNets(), 0);
+    int32_t stamp = 0;
+    std::vector<int32_t> aff_nets;
+    aff_nets.reserve(64);
+
+    struct ShiftEntry {
+        int32_t cid;
+        Coord old_x;
+        Coord new_x;
+    };
+    std::vector<ShiftEntry> shifts;
+    shifts.reserve(16);
+
+    constexpr int kMaxRipple = 6;  // Shift at most 6 neighbors on each side
+
+    for (int32_t i : cells) {
+        buildExtNetBoxes(design, pl, die, i, ext_boxes);
+        if (ext_boxes.empty()) continue;
+
+        xs.clear();
+        ys.clear();
+        for (const auto& eb : ext_boxes) {
+            xs.push_back(eb.ext_lx - eb.pin_min_dx);
+            xs.push_back(eb.ext_ux - eb.pin_max_dx);
+            ys.push_back(eb.ext_ly - eb.pin_min_dy);
+            ys.push_back(eb.ext_uy - eb.pin_max_dy);
+        }
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+
+        const size_t m = xs.size();
+        const Coord opt_lx = xs[m / 2 - 1], opt_ux = xs[m / 2];
+        const Coord opt_ly = ys[m / 2 - 1], opt_uy = ys[m / 2];
+        const Coord wi = design.cellW(i, die);
+
+        // Skip if already comfortably inside optimal region
+        if (pl.inst_x[i] >= opt_lx && pl.inst_x[i] <= opt_ux &&
+            pl.inst_y[i] >= opt_ly && pl.inst_y[i] <= opt_uy) {
+            continue;
+        }
+
+        const Coord opt_cx = std::clamp((opt_lx + opt_ux) / 2, ridx.start_x, ridx.end_x - wi);
+        const Coord opt_cy = std::clamp((opt_ly + opt_uy) / 2, ridx.start_y,
+                                        ridx.start_y + (ridx.R - 1) * ridx.row_h);
+        const int32_t r_cur = ridx.inst_row[i];
+        const int32_t r_mid = std::clamp(static_cast<int32_t>(std::llround(
+                                             static_cast<double>(opt_cy - ridx.start_y) / ridx.row_h)),
+                                         0, ridx.R - 1);
+        const int32_t r_begin = std::max(0, r_mid - 2);
+        const int32_t r_end   = std::min(ridx.R - 1, r_mid + 2);
+
+        HPWL best_gain = 0;
+        int32_t best_r = -1;
+        int32_t best_ins_pos = -1;
+        Coord best_xi = 0;
+        std::vector<ShiftEntry> best_shifts;
+
+        for (int32_t r = r_begin; r <= r_end; ++r) {
+            if (r == r_cur) continue;  // Same-row moves handled by OptimalRegion & PAV
+            if (row_used[r] + wi > row_len) continue;
+
+            const auto& rc = ridx.rows[r];
+            const int32_t rsz = static_cast<int32_t>(rc.size());
+            const Coord ry = ridx.start_y + r * ridx.row_h;
+
+            // Find insertion index by cell center
+            const Coord target_mid = opt_cx + wi / 2;
+            auto it = std::lower_bound(rc.begin(), rc.end(), target_mid, [&](int32_t cid, Coord val) {
+                return pl.inst_x[cid] + design.cellW(cid, die) / 2 < val;
+            });
+            const int32_t pos = static_cast<int32_t>(it - rc.begin());
+
+            // Try placing i at opt_cx and minimally rippling neighbors [pos-1..0] left and [pos..rsz-1] right
+            Coord xi = opt_cx;
+            shifts.clear();
+            bool feasible = true;
+
+            // Ripple left from pos-1
+            Coord left_lim = xi;
+            for (int32_t k = pos - 1; k >= 0; --k) {
+                const int32_t cid = rc[k];
+                const Coord cw = design.cellW(cid, die);
+                if (pl.inst_x[cid] + cw <= left_lim) break;
+                if (pos - 1 - k >= kMaxRipple) { feasible = false; break; }
+                const Coord nx = left_lim - cw;
+                if (nx < ridx.start_x) { feasible = false; break; }
+                shifts.push_back(ShiftEntry{cid, pl.inst_x[cid], nx});
+                left_lim = nx;
+            }
+            if (!feasible) continue;
+
+            // Ripple right from pos
+            Coord right_lim = xi + wi;
+            for (int32_t k = pos; k < rsz; ++k) {
+                const int32_t cid = rc[k];
+                const Coord cw = design.cellW(cid, die);
+                if (pl.inst_x[cid] >= right_lim) break;
+                if (k - pos >= kMaxRipple) { feasible = false; break; }
+                const Coord nx = right_lim;
+                if (nx + cw > ridx.end_x) { feasible = false; break; }
+                shifts.push_back(ShiftEntry{cid, pl.inst_x[cid], nx});
+                right_lim = nx + cw;
+            }
+            if (!feasible) continue;
+
+            // Exact delta-HPWL across union of nets of i and all shifted neighbors
+            ++stamp;
+            aff_nets.clear();
+            auto addNets = [&](int32_t cid) {
+                for (int32_t k = design.inst_net_start[cid]; k < design.inst_net_start[cid + 1]; ++k) {
+                    int32_t n = design.inst_nets[k];
+                    if (net_stamp[n] != stamp) {
+                        net_stamp[n] = stamp;
+                        aff_nets.push_back(n);
+                    }
+                }
+            };
+            addNets(i);
+            for (const auto& se : shifts) addNets(se.cid);
+
+            HPWL old_h = 0, new_h = 0;
+            for (int32_t n : aff_nets) old_h += evalNetOnDie(design, pl, die, n);
+
+            const Coord oi_x = pl.inst_x[i], oi_y = pl.inst_y[i];
+            pl.inst_x[i] = xi;
+            pl.inst_y[i] = ry;
+            for (const auto& se : shifts) pl.inst_x[se.cid] = se.new_x;
+
+            for (int32_t n : aff_nets) new_h += evalNetOnDie(design, pl, die, n);
+
+            // Restore
+            pl.inst_x[i] = oi_x;
+            pl.inst_y[i] = oi_y;
+            for (const auto& se : shifts) pl.inst_x[se.cid] = se.old_x;
+
+            const HPWL gain = old_h - new_h;
+            if (gain > best_gain) {
+                best_gain = gain;
+                best_r = r;
+                best_ins_pos = pos;
+                best_xi = xi;
+                best_shifts = shifts;
+            }
+        }
+
+        if (best_r >= 0) {
+            row_used[r_cur] -= wi;
+            row_used[best_r] += wi;
+            ridx.removeCell(i);
+            for (const auto& se : best_shifts) pl.inst_x[se.cid] = se.new_x;
+            pl.inst_x[i] = best_xi;
+            pl.inst_y[i] = ridx.start_y + best_r * ridx.row_h;
+            ridx.insertCell(i, best_r, best_ins_pos);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Component 3: Local Window Permutation Reordering (exact k=3,4)
 // ---------------------------------------------------------------------------
 void runWindowReorderPass(const Design& design, Die die, Placement& pl,
@@ -1311,6 +1491,12 @@ void runDetailedPlacement(const Design& design,
             runOptimalRegionPass(design, Die::Bottom, pl, ridx[0], rng);
         }
 
+        // 2B. Heterogeneous-width local row re-insertion with minimal ripple shift
+        for (int p = 0; p < params.reinsert_passes; ++p) {
+            runRowReinsertPass(design, Die::Top, pl, ridx[1], rng);
+            runRowReinsertPass(design, Die::Bottom, pl, ridx[0], rng);
+        }
+
         // 3. Local window permutation reordering (k=3, then k=4)
         for (int p = 0; p < params.window_passes; ++p) {
             runWindowReorderPass(design, Die::Top, pl, ridx[1], 3);
@@ -1351,7 +1537,7 @@ void runDetailedPlacement(const Design& design,
             std::printf("  [Detailed] outer=%d HPWL=%lld (delta=-%.2f%%)\n",
                         outer + 1, static_cast<long long>(cur_hpwl), gain_pct);
         }
-        if (gain_pct < 0.05) break;
+        if (gain_pct < 0.03) break;
     }
 }
 

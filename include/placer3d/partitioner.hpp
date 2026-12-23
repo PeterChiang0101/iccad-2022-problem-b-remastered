@@ -22,6 +22,14 @@ std::vector<Die> discretizePartition(const Design& design,
                                      const GlobalPlacementState& state,
                                      bool verbose = true);
 
+// Pin-density-aware tier assignment: places highest pin-density (deg / area) cells
+// onto the preferred (smaller-tech) die up to `top_fill_frac * maxArea(Top)` while
+// strictly guaranteeing utilization feasibility on both dies.
+std::vector<Die> pinDensityPartition(const Design& design,
+                                     double top_fill_frac = 0.998,
+                                     double deg_exponent  = 1.0,
+                                     bool verbose = true);
+
 // Refine die assignment using Geometry-Aware FM (1-cell flips + 2-cell local swaps)
 // directly optimizing exact 2-die HPWL with optimal terminals + local balance + terminal capacity.
 void refinePartitionGeometryAware(const Design& design,
