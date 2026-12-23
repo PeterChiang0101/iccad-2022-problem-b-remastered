@@ -235,6 +235,70 @@ std::vector<Die> pinDensityPartition(const Design& design,
     return die;
 }
 
+std::vector<Die> localBinPinDensityPartition(const Design& design,
+                                             const GlobalPlacementState& state,
+                                             int bin_dim,
+                                             double deg_exponent,
+                                             double top_fill_frac,
+                                             bool verbose) {
+    const int32_t N = design.numInsts();
+    Area sum_top = 0, sum_bot = 0;
+    for (int32_t i = 0; i < N; ++i) {
+        sum_top += design.cellArea(i, Die::Top);
+        sum_bot += design.cellArea(i, Die::Bottom);
+    }
+    const bool prefer_top = (sum_top <= sum_bot);
+    const Die primary = prefer_top ? Die::Top : Die::Bottom;
+
+    // Determine target fraction of primary area globally
+    const Area max_pri = design.maxArea(primary);
+    const Area target_pri_global = static_cast<Area>(static_cast<double>(max_pri) * std::clamp(top_fill_frac, 0.5, 1.0));
+    const double sum_pri = static_cast<double>(prefer_top ? sum_top : sum_bot);
+    const double target_frac = std::clamp(static_cast<double>(target_pri_global) / std::max(1.0, sum_pri), 0.1, 0.95);
+
+    const int B = std::max(2, std::min(bin_dim, static_cast<int>(std::sqrt(std::max(1, N)) / 2)));
+    const double bw = static_cast<double>(design.dieW()) / B;
+    const double bh = static_cast<double>(design.dieH()) / B;
+
+    std::vector<std::vector<int32_t>> bins(static_cast<size_t>(B) * B);
+    for (int32_t i = 0; i < N; ++i) {
+        int bx = std::clamp(static_cast<int>((state.x[i] - design.die_lx) / bw), 0, B - 1);
+        int by = std::clamp(static_cast<int>((state.y[i] - design.die_ly) / bh), 0, B - 1);
+        bins[static_cast<size_t>(by) * B + bx].push_back(i);
+    }
+
+    // Score each cell by normalized rank inside its local spatial bin (combining local area balance + pin density)
+    std::vector<double> pd(N);
+    for (int32_t i = 0; i < N; ++i) {
+        const double deg = std::max(1.0, static_cast<double>(design.inst_net_start[i + 1] - design.inst_net_start[i]));
+        pd[i] = std::pow(deg, deg_exponent) / std::max(1.0, static_cast<double>(design.cellArea(i, primary)));
+    }
+
+    GlobalPlacementState synth_state = state;
+    synth_state.z.assign(N, 0.5);
+
+    for (auto& members : bins) {
+        if (members.empty()) continue;
+        std::sort(members.begin(), members.end(), [&](int32_t a, int32_t b) {
+            if (pd[a] != pd[b]) return pd[a] > pd[b];
+            return a < b;
+        });
+        double bin_pri_total = 0.0;
+        for (int32_t id : members) bin_pri_total += static_cast<double>(design.cellArea(id, primary));
+        double cum = 0.0;
+        for (int32_t id : members) {
+            const double a = static_cast<double>(design.cellArea(id, primary));
+            // Assign smooth local rank score around threshold `target_frac`
+            const double pos = (cum + 0.5 * a) / std::max(1.0, bin_pri_total);
+            const double score = 0.5 + (target_frac - pos);  // >0.5 means primary die
+            synth_state.z[id] = prefer_top ? std::clamp(score, 0.0, 1.0) : std::clamp(1.0 - score, 0.0, 1.0);
+            cum += a;
+        }
+    }
+
+    return discretizePartition(design, synth_state, verbose);
+}
+
 void refinePartitionGeometryAware(const Design& design,
                                   const GlobalPlacementState& state,
                                   std::vector<Die>& inst_die,
@@ -518,16 +582,33 @@ void refinePartitionGeometryAware(const Design& design,
         if (moves == 0) break;
     }
 
-    // Phase 2: Local 2-cell Top<->Bottom swaps within the same spatial bin
-    // Crucial for ultra-tight utilization cases (e.g. case3_hidden 0.33% window!)
+    // Phase 2: Gain-Ordered Local 2-Cell Top<->Bottom Swaps within the same spatial bin
+    // Sorts Top and Bottom cells by their exact solo flip gain so the most-improving pairs
+    // are matched immediately even on ultra-tight utilization windows (e.g. case3_hidden 0.33%).
     std::vector<int32_t> net_mark(M, 0);
     int32_t mark_stamp = 0;
     std::vector<int32_t> affected_nets;
     affected_nets.reserve(64);
+    std::vector<double> solo_gain(N, 0.0);
 
     for (int pass = 0; pass < params.swap_passes; ++pass) {
         int32_t swaps = 0;
         const double cw = curCutWeight();
+
+        // Compute exact solo flip delta for all cells once per pass
+        for (int32_t i = 0; i < N; ++i) {
+            double dh = 0.0;
+            int32_t dc = 0;
+            for (int32_t idx = design.inst_net_start[i]; idx < design.inst_net_start[i + 1]; ++idx) {
+                const int32_t n = design.inst_nets[idx];
+                const int32_t old_cross = (net_cache[n].top_cnt > 0 && net_cache[n].bot_cnt > 0) ? 1 : 0;
+                int32_t new_cross = 0;
+                const double nh = evalNetIfFlipped(n, i, -1, new_cross);
+                dh += (nh - net_cache[n].hpwl);
+                dc += (new_cross - old_cross);
+            }
+            solo_gain[i] = dh + cw * dc;
+        }
 
         for (int b = 0; b < n_bins; ++b) {
             auto& members = bin_insts[b];
@@ -540,15 +621,18 @@ void refinePartitionGeometryAware(const Design& design,
             }
             if (tops.empty() || bots.empty()) continue;
 
-            std::shuffle(tops.begin(), tops.end(), rng);
-            std::shuffle(bots.begin(), bots.end(), rng);
+            // Sort ascending (most negative = biggest improvement!)
+            std::sort(tops.begin(), tops.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+            std::sort(bots.begin(), bots.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
 
-            const size_t n_pairs = std::min(tops.size(), bots.size());
-            const int k_try = std::min<int>(8, static_cast<int>(bots.size()));
+            const size_t top_limit = std::min(tops.size(), bots.size() * 2 + 16);
+            const int k_try = std::min<int>(12, static_cast<int>(bots.size()));
 
-            for (size_t ti = 0; ti < n_pairs; ++ti) {
+            for (size_t ti = 0; ti < top_limit; ++ti) {
                 const int32_t u = tops[ti];
                 if (inst_die[u] != Die::Top) continue;
+                // Early skip if even the best bottom partner cannot make combined solo gain negative
+                if (solo_gain[u] + solo_gain[bots[0]] > 500.0) break;
 
                 int32_t best_v = -1;
                 double best_delta = -1e-6;
@@ -558,8 +642,9 @@ void refinePartitionGeometryAware(const Design& design,
                 const Area atu = design.cellArea(u, Die::Top);
                 const Area abu = design.cellArea(u, Die::Bottom);
 
-                for (int k = 0; k < k_try; ++k) {
-                    const int32_t v = bots[(ti + k) % bots.size()];
+                int tried = 0;
+                for (size_t bi = 0; bi < bots.size() && tried < k_try; ++bi) {
+                    const int32_t v = bots[bi];
                     if (inst_die[v] != Die::Bottom) continue;
 
                     const Area atv = design.cellArea(v, Die::Top);
@@ -567,6 +652,7 @@ void refinePartitionGeometryAware(const Design& design,
                     const Area next_top = top_area - atu + atv;
                     const Area next_bot = bot_area + abu - abv;
                     if (next_top > max_top || next_bot > max_bot) continue;
+                    ++tried;
 
                     ++mark_stamp;
                     affected_nets.clear();

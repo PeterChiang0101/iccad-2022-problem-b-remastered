@@ -24,12 +24,15 @@ using namespace placer3d;
 
 namespace {
 
+enum class InitMode { True3D, PinDensity, Shrunk2D };
+
 struct StrategySpec {
     std::string name;
-    bool use_pin_density_part = false;
+    InitMode init_mode        = InitMode::True3D;
     double deg_exponent       = 1.0;
     double top_fill_frac      = 0.998;
-    bool post_stage2_fm       = false;
+    int local_bin_dim         = 12;
+    bool post_stage2_fm       = true;
     GlobalPlacerParams gp;
     PartitionParams pp;
     DetailedPlacerParams dp;
@@ -46,21 +49,19 @@ Placement runSingleStrategy(const Design& design, const StrategySpec& spec, bool
     GlobalPlacementState gp_state;
     std::vector<Die> inst_die;
 
-    if (spec.use_pin_density_part) {
+    if (spec.init_mode == InitMode::PinDensity) {
         // Pin-Density Tiering + Coupled Bi-Die Global Placement from center
         inst_die = pinDensityPartition(design, spec.top_fill_frac, spec.deg_exponent, verbose);
         gp.stage2_fresh_start = true;
         runStage2BiDie(design, inst_die, gp_state, gp);
-
-        if (spec.post_stage2_fm) {
-            // Refine partition on converged Stage 2 geometry, then run a quick warm Bi-Die polish
-            refinePartitionGeometryAware(design, gp_state, inst_die, pp);
-            GlobalPlacerParams gp_polish = gp;
-            gp_polish.stage2_fresh_start = false;
-            gp_polish.stage2_warm_den    = 0.04;
-            gp_polish.max_iters_stage2   = 250;
-            runStage2BiDie(design, inst_die, gp_state, gp_polish);
-        }
+    } else if (spec.init_mode == InitMode::Shrunk2D) {
+        // Pure Shrunk-2D ePlace -> Local Bin Pin-Density Partitioning -> FM -> Bi-Die ePlace
+        gp_state = runStage1Shrunk2D(design, gp);
+        inst_die = localBinPinDensityPartition(design, gp_state, spec.local_bin_dim,
+                                               spec.deg_exponent, spec.top_fill_frac, verbose);
+        refinePartitionGeometryAware(design, gp_state, inst_die, pp);
+        gp.stage2_fresh_start = false;
+        runStage2BiDie(design, inst_die, gp_state, gp);
     } else {
         // True-3D ePlace -> Discretize -> Geometry-Aware FM -> Coupled Bi-Die ePlace
         gp_state = runStage1True3D(design, gp);
@@ -68,15 +69,16 @@ Placement runSingleStrategy(const Design& design, const StrategySpec& spec, bool
         refinePartitionGeometryAware(design, gp_state, inst_die, pp);
         gp.stage2_fresh_start = false;
         runStage2BiDie(design, inst_die, gp_state, gp);
+    }
 
-        if (spec.post_stage2_fm) {
-            refinePartitionGeometryAware(design, gp_state, inst_die, pp);
-            GlobalPlacerParams gp_polish = gp;
-            gp_polish.stage2_fresh_start = false;
-            gp_polish.stage2_warm_den    = 0.04;
-            gp_polish.max_iters_stage2   = 250;
-            runStage2BiDie(design, inst_die, gp_state, gp_polish);
-        }
+    if (spec.post_stage2_fm) {
+        // Iterative 3D Co-Optimization: refine partition on converged Stage 2 geometry + warm Bi-Die polish
+        refinePartitionGeometryAware(design, gp_state, inst_die, pp);
+        GlobalPlacerParams gp_polish = gp;
+        gp_polish.stage2_fresh_start = false;
+        gp_polish.stage2_warm_den    = 0.04;
+        gp_polish.max_iters_stage2   = 250;
+        runStage2BiDie(design, inst_die, gp_state, gp_polish);
     }
 
     // Legalize both dies
@@ -98,144 +100,158 @@ Placement runSingleStrategy(const Design& design, const StrategySpec& spec, bool
 std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
     std::vector<StrategySpec> specs;
     const bool is_small = (design.numInsts() <= 6000);
+    const bool is_med   = (design.numInsts() > 6000 && design.numInsts() <= 60000);
 
-    // Strategy 0: Pin-Density (deg^1.0 / area, full top fill) + Bi-Die + Post-FM + Polish
+    // Strategy 0: Shrunk-2D + Local-Bin Pin-Density (deg^0.0) + Sharp Gamma + Co-Opt
     {
         StrategySpec s;
-        s.name = "pinden-d1.0-f998";
-        s.use_pin_density_part = true;
-        s.deg_exponent = 1.0;
-        s.top_fill_frac = 0.998;
+        s.name = "s2d-locbin-d0.0";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 0.0;
+        s.top_fill_frac = 0.995;
+        s.local_bin_dim = is_small ? 8 : 16;
         s.post_stage2_fm = true;
         s.gp.seed = seed;
-        s.gp.max_iters_stage2 = 650;
-        s.gp.target_density = 0.98;
-        s.gp.stop_overflow = 0.06;
+        s.gp.gamma_exp = 0.95;
+        s.gp.target_density = 1.00;
+        s.gp.stop_overflow = 0.055;
+        s.gp.stage2_warm_den = 0.01;
         s.pp.seed = seed;
         s.pp.fm_passes = 10;
         s.pp.swap_passes = 8;
         specs.push_back(s);
     }
 
-    // Strategy 1: Pin-Density (deg^0.3 / area, full top fill) + Bi-Die + Post-FM + Polish
+    // Strategy 1: Shrunk-2D + Local-Bin Pin-Density (deg^0.7, balanced fill 0.95) + Sharp Gamma
     {
         StrategySpec s;
-        s.name = "pinden-d0.3-f998";
-        s.use_pin_density_part = true;
-        s.deg_exponent = 0.3;
-        s.top_fill_frac = 0.998;
+        s.name = "s2d-locbin-d0.7";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 0.7;
+        s.top_fill_frac = 0.95;
+        s.local_bin_dim = is_small ? 8 : 16;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 101;
-        s.gp.max_iters_stage2 = 650;
+        s.gp.gamma_exp = 0.95;
         s.gp.target_density = 0.99;
-        s.gp.stop_overflow = 0.06;
+        s.gp.stop_overflow = 0.055;
+        s.gp.stage2_warm_den = 0.005;
+        if (is_med) s.gp.bin_dim_override = 512;
         s.pp.seed = seed + 101;
         s.pp.fm_passes = 10;
         s.pp.swap_passes = 8;
         specs.push_back(s);
     }
 
-    // Strategy 2: Pin-Density balanced top fill (0.93) + Hi-Res bins + Post-FM + Polish
+    // Strategy 2: Pure Area-First Pin-Density (deg^0.0) + Sharp Gamma + Co-Opt
     {
         StrategySpec s;
-        s.name = "pinden-d0.6-f93";
-        s.use_pin_density_part = true;
-        s.deg_exponent = 0.6;
-        s.top_fill_frac = 0.93;
+        s.name = "pinden-d0.0-sh";
+        s.init_mode = InitMode::PinDensity;
+        s.deg_exponent = 0.0;
+        s.top_fill_frac = 0.998;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 202;
-        s.gp.max_iters_stage2 = 650;
-        s.gp.target_density = 0.99;
-        s.gp.stop_overflow = 0.06;
-        if (is_small) s.gp.bin_dim_override = 128;
+        s.gp.gamma_exp = 0.95;
+        s.gp.target_density = 1.00;
+        s.gp.stop_overflow = 0.055;
         s.pp.seed = seed + 202;
         s.pp.fm_passes = 10;
         s.pp.swap_passes = 8;
         specs.push_back(s);
     }
 
-    // Strategy 3: Pure Area-First (deg^0.0 / area) + Compact density 1.00 + Post-FM + Polish
+    // Strategy 3: Balanced Pin-Density (deg^0.6, fill 0.94) + Sharp Gamma + Co-Opt
     {
         StrategySpec s;
-        s.name = "pinden-d0.0-c100";
-        s.use_pin_density_part = true;
-        s.deg_exponent = 0.0;
-        s.top_fill_frac = 0.998;
+        s.name = "pinden-d0.6-f94";
+        s.init_mode = InitMode::PinDensity;
+        s.deg_exponent = 0.6;
+        s.top_fill_frac = 0.94;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 303;
-        s.gp.max_iters_stage2 = 650;
+        s.gp.gamma_exp = 0.95;
         s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.06;
-        if (is_small) s.gp.bin_dim_override = 128;
+        s.gp.stop_overflow = 0.055;
+        if (is_small) s.gp.bin_dim_override = 256;
         s.pp.seed = seed + 303;
         s.pp.fm_passes = 10;
         s.pp.swap_passes = 8;
         specs.push_back(s);
     }
 
-    // Strategy 4: True-3D ePlace with Pin-Density z-prior + Bi-Die + Post-FM + Polish
+    // Strategy 4: Pin-Density (deg^1.0, fill 0.998) + Sharp Gamma + Hi-Res
     {
         StrategySpec s;
-        s.name = "true3d-pdinit";
-        s.use_pin_density_part = false;
+        s.name = "pinden-d1.0-sh";
+        s.init_mode = InitMode::PinDensity;
+        s.deg_exponent = 1.0;
+        s.top_fill_frac = 0.998;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 404;
-        s.gp.pin_density_z_init = true;
-        s.gp.z_wl_weight = 0.10;
-        s.gp.z_bin_weight = 0.02;
-        s.gp.stage2_warm_den = 0.004;
-        s.gp.target_density = 0.98;
+        s.gp.gamma_exp = 0.90;
+        s.gp.target_density = 0.99;
+        s.gp.stop_overflow = 0.055;
+        if (is_med) s.gp.bin_dim_override = 512;
         s.pp.seed = seed + 404;
+        s.pp.fm_passes = 10;
+        s.pp.swap_passes = 8;
         specs.push_back(s);
     }
 
-    // Strategy 5: True-3D ePlace spatial folding + Bi-Die + Post-FM + Polish
+    // Strategy 5: True-3D with Pin-Density z-init + Sharp Gamma + Co-Opt
     {
         StrategySpec s;
-        s.name = "true3d-spatial";
-        s.use_pin_density_part = false;
+        s.name = "true3d-pd-sh";
+        s.init_mode = InitMode::True3D;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 505;
-        s.gp.pin_density_z_init = false;
-        s.gp.z_wl_weight = 0.08;
-        s.gp.z_bin_weight = 0.01;
-        s.gp.stage2_warm_den = 0.003;
-        s.gp.target_density = 0.98;
+        s.gp.pin_density_z_init = true;
+        s.gp.gamma_exp = 0.90;
+        s.gp.z_wl_weight = 0.10;
+        s.gp.z_bin_weight = 0.02;
+        s.gp.stage2_warm_den = 0.004;
+        s.gp.target_density = 1.00;
         s.pp.seed = seed + 505;
         specs.push_back(s);
     }
 
-    // Strategy 6: True-3D spatial folding, compact density 1.00 + finer bins (small cases)
+    // Strategy 6: True-3D Spatial Folding + Sharp Gamma + Hi-Res
     {
         StrategySpec s;
-        s.name = "true3d-compact";
-        s.use_pin_density_part = false;
+        s.name = "true3d-sp-sh";
+        s.init_mode = InitMode::True3D;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 606;
         s.gp.pin_density_z_init = false;
-        s.gp.z_wl_weight = 0.05;
+        s.gp.gamma_exp = 0.95;
+        s.gp.z_wl_weight = 0.06;
         s.gp.z_bin_weight = 0.01;
         s.gp.stage2_warm_den = 0.003;
         s.gp.target_density = 1.00;
-        if (is_small) s.gp.bin_dim_override = 128;
+        if (is_small) s.gp.bin_dim_override = 256;
+        if (is_med) s.gp.bin_dim_override = 512;
         s.pp.seed = seed + 606;
         specs.push_back(s);
     }
 
-    // Strategy 7: True-3D with stronger min-cut z_wl + pin-density init + compact
+    // Strategy 7: Shrunk-2D + Local-Bin Pin-Density (deg^1.0, full fill) + Ultra-Sharp Gamma
     {
         StrategySpec s;
-        s.name = "true3d-pd-c100";
-        s.use_pin_density_part = false;
+        s.name = "s2d-locbin-d1.0";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 1.0;
+        s.top_fill_frac = 0.998;
+        s.local_bin_dim = is_small ? 8 : 20;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 707;
-        s.gp.pin_density_z_init = true;
-        s.gp.z_wl_weight = 0.16;
-        s.gp.z_bin_weight = 0.04;
-        s.gp.stage2_warm_den = 0.005;
+        s.gp.gamma_exp = 1.00;
         s.gp.target_density = 1.00;
-        if (is_small) s.gp.bin_dim_override = 128;
+        s.gp.stop_overflow = 0.05;
+        s.gp.stage2_warm_den = 0.008;
         s.pp.seed = seed + 707;
+        s.pp.fm_passes = 10;
+        s.pp.swap_passes = 8;
         specs.push_back(s);
     }
 

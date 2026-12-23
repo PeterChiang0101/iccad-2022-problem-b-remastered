@@ -297,9 +297,9 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                                              static_cast<double>(opt_cy - ridx.start_y) / ridx.row_h)),
                                          0, ridx.R - 1);
 
-        // Candidate rows (up to 7 rows around optimal y)
-        int32_t r_begin = std::max(r_lo, r_mid - 3);
-        int32_t r_end   = std::min(r_hi, r_mid + 3);
+        // Candidate rows (up to 9 rows around optimal y)
+        int32_t r_begin = std::max(r_lo, r_mid - 4);
+        int32_t r_end   = std::min(r_hi, r_mid + 4);
 
         Coord i_lo = 0, i_hi = 0;
         ridx.slotBounds(design, pl, i, i_lo, i_hi);
@@ -359,8 +359,8 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                 }
             }
 
-            // 2. Check compatible-width swaps with nearby cells (pos-2 .. pos+2)
-            for (int32_t idx_j = std::max(0, pos - 2); idx_j < std::min(rsz, pos + 3); ++idx_j) {
+            // 2. Check compatible-width swaps with nearby cells (pos-4 .. pos+4)
+            for (int32_t idx_j = std::max(0, pos - 4); idx_j < std::min(rsz, pos + 5); ++idx_j) {
                 const int32_t j = rc[idx_j];
                 if (j == i) continue;
                 const Coord wj = design.cellW(j, die);
@@ -1495,6 +1495,16 @@ void runDetailedPlacement(const Design& design,
         for (int p = 0; p < params.reinsert_passes; ++p) {
             runRowReinsertPass(design, Die::Top, pl, ridx[1], rng);
             runRowReinsertPass(design, Die::Bottom, pl, ridx[0], rng);
+        }
+
+        // Mid-pass terminal re-optimization to break cell-terminal anchor locks
+        {
+            TerminalPlacerParams tp_mid;
+            tp_mid.swap_passes = 4;
+            tp_mid.search_radius = 4;
+            tp_mid.offgrid_passes = 2;
+            tp_mid.verbose = false;
+            placeTerminals(design, pl, tp_mid);
         }
 
         // 3. Local window permutation reordering (k=3, then k=4)

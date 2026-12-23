@@ -30,6 +30,16 @@ std::vector<Die> pinDensityPartition(const Design& design,
                                      double deg_exponent  = 1.0,
                                      bool verbose = true);
 
+// Spatially-balanced local-bin pin-density tier assignment on converged 2D coordinates.
+// Balances Top/Bottom area within every local spatial bin while prioritizing
+// high-pin-density/small cells for the preferred die and strictly guaranteeing global legality.
+std::vector<Die> localBinPinDensityPartition(const Design& design,
+                                             const GlobalPlacementState& state,
+                                             int bin_dim = 12,
+                                             double deg_exponent = 0.5,
+                                             double top_fill_frac = 0.995,
+                                             bool verbose = true);
+
 // Refine die assignment using Geometry-Aware FM (1-cell flips + 2-cell local swaps)
 // directly optimizing exact 2-die HPWL with optimal terminals + local balance + terminal capacity.
 void refinePartitionGeometryAware(const Design& design,
