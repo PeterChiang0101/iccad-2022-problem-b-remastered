@@ -23,13 +23,13 @@ struct GlobalPlacerParams {
     int max_iters_stage2   = 650;
     double target_density  = 0.99;  // Pack real cells tightly, fillers absorb whitespace
     double stop_overflow   = 0.055;
-    double gamma_exp       = 0.90;  // DREAMPlace WA gamma sharpness exponent (0.5=blurry, 1.0=sharp)
+    double gamma_scale     = 1.0;   // Multiplier on base_gamma (e.g. 0.5=ultra-sharp, 1.0=standard)
     double z_wl_weight     = 0.10;  // Relative weight of z-wirelength in Stage 1
     double z_bin_weight    = 0.02;  // Late binarity push in Stage 1
     double f_bias          = 0.85;  // Target top-die fill bias within feasible window [0, 1]
     double init_den_ratio  = 4e-4;
     double stage2_warm_den = 0.005; // Density/wl ratio for Stage 2
-    double term_den_scale  = 0.30;  // Relative weight of terminal electrostatic field
+    double term_den_scale  = 0.35;  // Relative weight of terminal electrostatic field
     bool stage2_fresh_start = false; // If true, initialize Stage 2 from die center
     bool pin_density_z_init = false; // If true, initialize Stage 1 z using pin-density prior
     int bin_dim_override   = 0;     // 0 = auto based on numInsts

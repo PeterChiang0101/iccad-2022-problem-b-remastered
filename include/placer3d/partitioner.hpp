@@ -12,7 +12,7 @@ struct PartitionParams {
     int swap_passes        = 8;
     int bin_dim            = 16;      // Local spatial density grid for balanced tiering
     double local_den_w     = 0.0;     // Penalty weight on local die density imbalance (auto-calibrated if <= 0)
-    double cut_penalty_w   = 0.0;     // Extra penalty per crossing net (auto-calibrated)
+    double cut_penalty_w   = -1.0;    // Extra penalty per crossing net (< 0 = auto)
     uint32_t seed          = 42;
     bool verbose           = true;
 };

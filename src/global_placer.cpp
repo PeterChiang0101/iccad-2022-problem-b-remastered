@@ -472,7 +472,7 @@ GlobalPlacementState runStage1True3D(const Design& design,
     // Evaluate WL + Density gradients at (cx, cy, cz)
     double cur_hpwl = 0.0, cur_ovf_top = 1.0, cur_ovf_bot = 1.0;
     double lambda_den = 0.0;
-    const double base_gamma_xy = 1.4 * bw;  // With 10^(0.5*coef): 4.4*bw (high ovf) -> 0.44*bw (low ovf)
+    const double base_gamma_xy = 1.4 * params.gamma_scale * bw;  // With 10^(0.5*coef): 4.4*s*bw -> 0.44*s*bw
     double gamma_xy = base_gamma_xy;
     const double gamma_z = 0.12;
     const double z_wl_w = params.z_wl_weight;
@@ -1068,7 +1068,7 @@ void runStage2BiDie(const Design& design,
 
     double cur_hpwl = 0.0, cur_ovf_top = 1.0, cur_ovf_bot = 1.0, cur_ovf_term = 0.0;
     double lam_top = 0.0, lam_bot = 0.0, lam_term = 0.0;
-    const double base_gamma = 1.2 * bw;  // With 10^(0.5*coef): 3.8*bw (high ovf) -> 0.38*bw (low ovf)
+    const double base_gamma = 1.2 * params.gamma_scale * bw;  // With 10^(0.5*coef): 3.8*s*bw -> 0.38*s*bw
     double gamma = base_gamma;
 
     auto evalGrad = [&](const std::vector<double>& cx,
@@ -1644,7 +1644,7 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     std::vector<double> den_gx(total_objs, 0.0), den_gy(total_objs, 0.0);
 
     double cur_hpwl = 0.0, cur_ovf = 1.0, lam = 0.0;
-    const double base_gamma = 1.2 * bw;  // With 10^(0.5*coef): 3.8*bw (high ovf) -> 0.38*bw (low ovf)
+    const double base_gamma = 1.2 * params.gamma_scale * bw;  // With 10^(0.5*coef): 3.8*s*bw -> 0.38*s*bw
     double gamma = base_gamma;
 
     auto evalGrad = [&](const std::vector<double>& cx,

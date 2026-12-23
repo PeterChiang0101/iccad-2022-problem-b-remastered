@@ -499,7 +499,7 @@ void refinePartitionGeometryAware(const Design& design,
 
     // Penalty weights calibrated to physical wirelength scale
     const double term_pitch = 0.5 * (design.termPitchX() + design.termPitchY());
-    const double base_cut_w = (params.cut_penalty_w > 0.0) ? params.cut_penalty_w : (0.10 * term_pitch);
+    const double base_cut_w = (params.cut_penalty_w >= 0.0) ? params.cut_penalty_w : (0.15 * term_pitch);
     const double avg_cell_w = std::sqrt(static_cast<double>(design.dieArea()) / std::max(1, N));
     const double den_w = (params.local_den_w > 0.0) ? params.local_den_w : (2.0 * avg_cell_w * B);
     const double bin_cap_ratio = 0.96;

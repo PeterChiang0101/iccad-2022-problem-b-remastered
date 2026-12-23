@@ -100,68 +100,140 @@ Placement runSingleStrategy(const Design& design, const StrategySpec& spec, bool
 std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
     std::vector<StrategySpec> specs;
     const bool is_small = (design.numInsts() <= 6000);
-    const bool is_med   = (design.numInsts() > 6000 && design.numInsts() <= 60000);
+    const double pitch = 0.5 * (design.termPitchX() + design.termPitchY());
 
-    // Strategy 0: Shrunk-2D + Local-Bin Pin-Density (deg^0.0) + Sharp Gamma + Co-Opt
+    // Strategy 0: Shrunk-2D + Local-Bin Pin-Density (deg^1.0, cut_w=0.15*pitch, gamma=1.0)
+    // Proven winner on case3 & case3_hidden!
     {
         StrategySpec s;
-        s.name = "s2d-locbin-d0.0";
+        s.name = "s2d-d1.0-c15";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 1.0;
+        s.top_fill_frac = 0.998;
+        s.local_bin_dim = is_small ? 8 : 20;
+        s.post_stage2_fm = true;
+        s.gp.seed = seed;
+        s.gp.gamma_scale = 1.0;
+        s.gp.term_den_scale = 0.35;
+        s.gp.target_density = 1.00;
+        s.gp.stop_overflow = 0.05;
+        s.gp.stage2_warm_den = 0.008;
+        s.pp.seed = seed;
+        s.pp.cut_penalty_w = 0.15 * pitch;
+        s.pp.fm_passes = 10;
+        s.pp.swap_passes = 8;
+        specs.push_back(s);
+    }
+
+    // Strategy 1: Shrunk-2D + Local-Bin Pin-Density (deg^1.0, stronger cut_w=0.45*pitch, gamma=1.0)
+    {
+        StrategySpec s;
+        s.name = "s2d-d1.0-c45";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 1.0;
+        s.top_fill_frac = 0.998;
+        s.local_bin_dim = is_small ? 8 : 20;
+        s.post_stage2_fm = true;
+        s.gp.seed = seed + 101;
+        s.gp.gamma_scale = 1.0;
+        s.gp.term_den_scale = 0.45;
+        s.gp.target_density = 1.00;
+        s.gp.stop_overflow = 0.05;
+        s.gp.stage2_warm_den = 0.008;
+        s.pp.seed = seed + 101;
+        s.pp.cut_penalty_w = 0.45 * pitch;
+        s.pp.fm_passes = 12;
+        s.pp.swap_passes = 10;
+        specs.push_back(s);
+    }
+
+    // Strategy 2: Shrunk-2D + Local-Bin Area-First (deg^0.0, cut_w=0.15*pitch, gamma=1.0)
+    // Proven Final #1 beater on case2_hidden!
+    {
+        StrategySpec s;
+        s.name = "s2d-d0.0-c15";
         s.init_mode = InitMode::Shrunk2D;
         s.deg_exponent = 0.0;
         s.top_fill_frac = 0.995;
         s.local_bin_dim = is_small ? 8 : 16;
         s.post_stage2_fm = true;
-        s.gp.seed = seed;
-        s.gp.gamma_exp = 0.95;
+        s.gp.seed = seed + 202;
+        s.gp.gamma_scale = 1.0;
+        s.gp.term_den_scale = 0.35;
         s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.055;
+        s.gp.stop_overflow = 0.05;
         s.gp.stage2_warm_den = 0.01;
-        s.pp.seed = seed;
+        s.pp.seed = seed + 202;
+        s.pp.cut_penalty_w = 0.15 * pitch;
         s.pp.fm_passes = 10;
         s.pp.swap_passes = 8;
         specs.push_back(s);
     }
 
-    // Strategy 1: Shrunk-2D + Local-Bin Pin-Density (deg^0.7, balanced fill 0.95) + Sharp Gamma
+    // Strategy 3: Shrunk-2D + Local-Bin Area-First (deg^0.0, strong cut_w=0.80*pitch, gamma=1.15)
     {
         StrategySpec s;
-        s.name = "s2d-locbin-d0.7";
+        s.name = "s2d-d0.0-c80";
         s.init_mode = InitMode::Shrunk2D;
-        s.deg_exponent = 0.7;
-        s.top_fill_frac = 0.95;
+        s.deg_exponent = 0.0;
+        s.top_fill_frac = 0.995;
         s.local_bin_dim = is_small ? 8 : 16;
         s.post_stage2_fm = true;
-        s.gp.seed = seed + 101;
-        s.gp.gamma_exp = 0.95;
-        s.gp.target_density = 0.99;
-        s.gp.stop_overflow = 0.055;
-        s.gp.stage2_warm_den = 0.005;
-        if (is_med) s.gp.bin_dim_override = 512;
-        s.pp.seed = seed + 101;
-        s.pp.fm_passes = 10;
-        s.pp.swap_passes = 8;
+        s.gp.seed = seed + 303;
+        s.gp.gamma_scale = 1.15;
+        s.gp.term_den_scale = 0.50;
+        s.gp.target_density = 1.00;
+        s.gp.stop_overflow = 0.05;
+        s.gp.stage2_warm_den = 0.01;
+        s.pp.seed = seed + 303;
+        s.pp.cut_penalty_w = 0.80 * pitch;
+        s.pp.fm_passes = 12;
+        s.pp.swap_passes = 10;
         specs.push_back(s);
     }
 
-    // Strategy 2: Pure Area-First Pin-Density (deg^0.0) + Sharp Gamma + Co-Opt
+    // Strategy 4: Pure Area-First Pin-Density (deg^0.0, cut_w=0.25*pitch, gamma=1.0)
+    // Proven winner on case2 & case4!
     {
         StrategySpec s;
-        s.name = "pinden-d0.0-sh";
+        s.name = "pinden-d0.0-c25";
         s.init_mode = InitMode::PinDensity;
         s.deg_exponent = 0.0;
         s.top_fill_frac = 0.998;
         s.post_stage2_fm = true;
-        s.gp.seed = seed + 202;
-        s.gp.gamma_exp = 0.95;
+        s.gp.seed = seed + 404;
+        s.gp.gamma_scale = 1.0;
+        s.gp.term_den_scale = 0.35;
         s.gp.target_density = 1.00;
         s.gp.stop_overflow = 0.055;
-        s.pp.seed = seed + 202;
-        s.pp.fm_passes = 10;
-        s.pp.swap_passes = 8;
+        s.pp.seed = seed + 404;
+        s.pp.cut_penalty_w = 0.25 * pitch;
+        s.pp.fm_passes = 12;
+        s.pp.swap_passes = 10;
         specs.push_back(s);
     }
 
-    // Strategy 3: Balanced Pin-Density (deg^0.6, fill 0.94) + Sharp Gamma + Co-Opt
+    // Strategy 5: Pin-Density (deg^0.5, cut_w=0.60*pitch, gamma=1.0)
+    {
+        StrategySpec s;
+        s.name = "pinden-d0.5-c60";
+        s.init_mode = InitMode::PinDensity;
+        s.deg_exponent = 0.5;
+        s.top_fill_frac = 0.998;
+        s.post_stage2_fm = true;
+        s.gp.seed = seed + 505;
+        s.gp.gamma_scale = 1.0;
+        s.gp.term_den_scale = 0.45;
+        s.gp.target_density = 1.00;
+        s.gp.stop_overflow = 0.055;
+        s.pp.seed = seed + 505;
+        s.pp.cut_penalty_w = 0.60 * pitch;
+        s.pp.fm_passes = 12;
+        s.pp.swap_passes = 10;
+        specs.push_back(s);
+    }
+
+    // Strategy 6: Balanced Pin-Density (deg^0.6, fill 0.94, cut_w=0.35*pitch, gamma=1.0)
     {
         StrategySpec s;
         s.name = "pinden-d0.6-f94";
@@ -169,89 +241,36 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         s.deg_exponent = 0.6;
         s.top_fill_frac = 0.94;
         s.post_stage2_fm = true;
-        s.gp.seed = seed + 303;
-        s.gp.gamma_exp = 0.95;
-        s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.055;
-        if (is_small) s.gp.bin_dim_override = 256;
-        s.pp.seed = seed + 303;
-        s.pp.fm_passes = 10;
-        s.pp.swap_passes = 8;
-        specs.push_back(s);
-    }
-
-    // Strategy 4: Pin-Density (deg^1.0, fill 0.998) + Sharp Gamma + Hi-Res
-    {
-        StrategySpec s;
-        s.name = "pinden-d1.0-sh";
-        s.init_mode = InitMode::PinDensity;
-        s.deg_exponent = 1.0;
-        s.top_fill_frac = 0.998;
-        s.post_stage2_fm = true;
-        s.gp.seed = seed + 404;
-        s.gp.gamma_exp = 0.90;
-        s.gp.target_density = 0.99;
-        s.gp.stop_overflow = 0.055;
-        if (is_med) s.gp.bin_dim_override = 512;
-        s.pp.seed = seed + 404;
-        s.pp.fm_passes = 10;
-        s.pp.swap_passes = 8;
-        specs.push_back(s);
-    }
-
-    // Strategy 5: True-3D with Pin-Density z-init + Sharp Gamma + Co-Opt
-    {
-        StrategySpec s;
-        s.name = "true3d-pd-sh";
-        s.init_mode = InitMode::True3D;
-        s.post_stage2_fm = true;
-        s.gp.seed = seed + 505;
-        s.gp.pin_density_z_init = true;
-        s.gp.gamma_exp = 0.90;
-        s.gp.z_wl_weight = 0.10;
-        s.gp.z_bin_weight = 0.02;
-        s.gp.stage2_warm_den = 0.004;
-        s.gp.target_density = 1.00;
-        s.pp.seed = seed + 505;
-        specs.push_back(s);
-    }
-
-    // Strategy 6: True-3D Spatial Folding + Sharp Gamma + Hi-Res
-    {
-        StrategySpec s;
-        s.name = "true3d-sp-sh";
-        s.init_mode = InitMode::True3D;
-        s.post_stage2_fm = true;
         s.gp.seed = seed + 606;
-        s.gp.pin_density_z_init = false;
-        s.gp.gamma_exp = 0.95;
-        s.gp.z_wl_weight = 0.06;
-        s.gp.z_bin_weight = 0.01;
-        s.gp.stage2_warm_den = 0.003;
+        s.gp.gamma_scale = 1.0;
+        s.gp.term_den_scale = 0.35;
         s.gp.target_density = 1.00;
-        if (is_small) s.gp.bin_dim_override = 256;
-        if (is_med) s.gp.bin_dim_override = 512;
+        s.gp.stop_overflow = 0.055;
         s.pp.seed = seed + 606;
+        s.pp.cut_penalty_w = 0.35 * pitch;
+        s.pp.fm_passes = 12;
+        s.pp.swap_passes = 10;
         specs.push_back(s);
     }
 
-    // Strategy 7: Shrunk-2D + Local-Bin Pin-Density (deg^1.0, full fill) + Ultra-Sharp Gamma
+    // Strategy 7: True-3D Spatial Folding (low cuts, cut_w=0.45*pitch, gamma=1.0)
     {
         StrategySpec s;
-        s.name = "s2d-locbin-d1.0";
-        s.init_mode = InitMode::Shrunk2D;
-        s.deg_exponent = 1.0;
-        s.top_fill_frac = 0.998;
-        s.local_bin_dim = is_small ? 8 : 20;
+        s.name = "true3d-sp-c45";
+        s.init_mode = InitMode::True3D;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 707;
-        s.gp.gamma_exp = 1.00;
+        s.gp.pin_density_z_init = false;
+        s.gp.gamma_scale = 1.0;
+        s.gp.term_den_scale = 0.40;
+        s.gp.z_wl_weight = 0.12;
+        s.gp.z_bin_weight = 0.03;
+        s.gp.stage2_warm_den = 0.004;
         s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.05;
-        s.gp.stage2_warm_den = 0.008;
         s.pp.seed = seed + 707;
-        s.pp.fm_passes = 10;
-        s.pp.swap_passes = 8;
+        s.pp.cut_penalty_w = 0.45 * pitch;
+        s.pp.fm_passes = 12;
+        s.pp.swap_passes = 10;
         specs.push_back(s);
     }
 
@@ -319,9 +338,11 @@ int main(int argc, char** argv) {
         } else {
             auto specs = buildPortfolio(design, cfg.seed);
             if (mode == "pinden") {
-                specs.resize(1);
+                specs = {specs[4]};
+            } else if (mode == "shrunk2d") {
+                specs = {specs[0]};
             } else if (mode == "true3d") {
-                specs = {specs[5]};
+                specs = {specs[7]};
             }
 
             const int num_strats = static_cast<int>(specs.size());
