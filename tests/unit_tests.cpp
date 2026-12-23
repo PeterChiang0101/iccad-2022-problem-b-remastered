@@ -1,9 +1,13 @@
 #include "placer3d/evaluator.hpp"
+#include "placer3d/fft2d.hpp"
+#include "placer3d/global_placer.hpp"
 #include "placer3d/parser.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 
 #define CHECK(cond)                                                                      \
@@ -80,9 +84,82 @@ static void testParseCase4Speed() {
     std::cout << "[PASS] testParseCase4Speed (220,845 insts, 220,071 nets)\n";
 }
 
+static void testElectrostaticField2D() {
+    // Test exact Poisson solution on single cosine mode:
+    // rho(x, y) = cos(pi*u*x/W) * cos(pi*v*y/H)
+    // Exact phi(x, y) = rho(x, y) / (wu^2 + wv^2)
+    // Exact Ex(x, y) = +wu * sin(pi*u*x/W) * cos(pi*v*y/H) / (wu^2 + wv^2)
+    // Exact Ey(x, y) = +wv * cos(pi*u*x/W) * sin(pi*v*y/H) / (wu^2 + wv^2)
+    constexpr double kPi = 3.141592653589793238462643383279502884;
+    const int nx = 32, ny = 16;
+    const double W = 1.25, H = 0.8;
+    const int u = 3, v = 2;
+    const double wu = kPi * u / W;
+    const double wv = kPi * v / H;
+    const double denom = wu * wu + wv * wv;
+
+    std::vector<double> rho(nx * ny);
+    for (int k = 0; k < ny; ++k) {
+        const double y = (k + 0.5) * H / ny;
+        for (int j = 0; j < nx; ++j) {
+            const double x = (j + 0.5) * W / nx;
+            rho[k * nx + j] = std::cos(wu * x) * std::cos(wv * y);
+        }
+    }
+
+    ElectrostaticField2D field(nx, ny, W, H);
+    std::vector<double> ex, ey, phi;
+    field.solve(rho, ex, ey, &phi);
+
+    double max_err_phi = 0.0, max_err_ex = 0.0, max_err_ey = 0.0;
+    for (int k = 0; k < ny; ++k) {
+        const double y = (k + 0.5) * H / ny;
+        for (int j = 0; j < nx; ++j) {
+            const double x = (j + 0.5) * W / nx;
+            const double ref_phi = std::cos(wu * x) * std::cos(wv * y) / denom;
+            const double ref_ex  = wu * std::sin(wu * x) * std::cos(wv * y) / denom;
+            const double ref_ey  = wv * std::cos(wu * x) * std::sin(wv * y) / denom;
+            max_err_phi = std::max(max_err_phi, std::abs(phi[k * nx + j] - ref_phi));
+            max_err_ex  = std::max(max_err_ex,  std::abs(ex[k * nx + j]  - ref_ex));
+            max_err_ey  = std::max(max_err_ey,  std::abs(ey[k * nx + j]  - ref_ey));
+        }
+    }
+    CHECK(max_err_phi < 1e-12);
+    CHECK(max_err_ex  < 1e-12);
+    CHECK(max_err_ey  < 1e-12);
+
+    // Also test repulsion sign: positive peak at center -> Ex > 0 to the right, Ex < 0 to the left
+    std::fill(rho.begin(), rho.end(), 0.0);
+    rho[(ny / 2) * nx + (nx / 2)] = 10.0;
+    field.solve(rho, ex, ey, &phi);
+    CHECK(ex[(ny / 2) * nx + (nx / 2 + 2)] > 0.0);
+    CHECK(ex[(ny / 2) * nx + (nx / 2 - 2)] < 0.0);
+    CHECK(ey[(ny / 2 + 2) * nx + (nx / 2)] > 0.0);
+    CHECK(ey[(ny / 2 - 2) * nx + (nx / 2)] < 0.0);
+    CHECK(phi[(ny / 2) * nx + (nx / 2)] > phi[0]);
+
+    std::cout << "[PASS] testElectrostaticField2D (max_err=" << max_err_ex << ")\n";
+}
+
+static void testGlobalPlacerCase2Smoke() {
+    Design d = parseDesign("../testcase/public/Problem B_case2_0516.txt");
+    GlobalPlacerParams p;
+    p.max_iters_stage1 = 150;
+    p.verbose = false;
+    auto st = runStage1True3D(d, p);
+    CHECK(static_cast<int32_t>(st.x.size()) == d.numInsts());
+    for (int32_t i = 0; i < d.numInsts(); ++i) {
+        CHECK(std::isfinite(st.x[i]) && std::isfinite(st.y[i]) && std::isfinite(st.z[i]));
+        CHECK(st.z[i] >= -1e-9 && st.z[i] <= 1.0 + 1e-9);
+    }
+    std::cout << "[PASS] testGlobalPlacerCase2Smoke\n";
+}
+
 int main() {
     testParseAndEvalCase1();
     testParseCase4Speed();
+    testElectrostaticField2D();
+    testGlobalPlacerCase2Smoke();
     std::cout << "All unit tests passed!\n";
     return 0;
 }

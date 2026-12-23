@@ -16,6 +16,8 @@ option(ENABLE_NATIVE_ARCH "Enable -march=native optimization" ON)
 add_library(placer3d_core STATIC
     src/parser.cpp
     src/evaluator.cpp
+    src/fft2d.cpp
+    src/global_placer.cpp
 )
 
 target_include_directories(placer3d_core PUBLIC
