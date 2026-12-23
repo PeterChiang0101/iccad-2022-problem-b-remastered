@@ -16,13 +16,6 @@ option(ENABLE_NATIVE_ARCH "Enable -march=native optimization" ON)
 add_library(placer3d_core STATIC
     src/parser.cpp
     src/evaluator.cpp
-    src/fft2d.cpp
-    src/global_placer.cpp
-    src/partitioner.cpp
-    src/legalizer.cpp
-    src/terminal_placer.cpp
-    src/detailed_placer.cpp
-    src/small_solver.cpp
 )
 
 target_include_directories(placer3d_core PUBLIC
@@ -38,9 +31,6 @@ target_compile_options(placer3d_core PUBLIC
 target_link_libraries(placer3d_core PUBLIC
     OpenMP::OpenMP_CXX
 )
-
-add_executable(placer3d src/main.cpp)
-target_link_libraries(placer3d PRIVATE placer3d_core)
 
 enable_testing()
 add_executable(unit_tests tests/unit_tests.cpp)
