@@ -1,7 +1,9 @@
+#include "placer3d/detailed_placer.hpp"
 #include "placer3d/evaluator.hpp"
 #include "placer3d/fft2d.hpp"
 #include "placer3d/global_placer.hpp"
 #include "placer3d/parser.hpp"
+#include "placer3d/small_solver.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -155,11 +157,28 @@ static void testGlobalPlacerCase2Smoke() {
     std::cout << "[PASS] testGlobalPlacerCase2Smoke\n";
 }
 
+static void testSmallSolverAndSingleRow() {
+    Design d = parseDesign("../testcase/public/Problem B_case1_0506.txt");
+    Placement pl = solveSmallDesign(d, 42, false);
+    EvalResult ev = evaluate(d, pl);
+    CHECK(ev.legal);
+    CHECK(ev.total_hpwl <= 100);  // Must match or beat Beta Rank #1 (100)
+
+    HPWL before = ev.total_hpwl;
+    optimizeSingleRowPositions(d, Die::Top, pl);
+    optimizeSingleRowPositions(d, Die::Bottom, pl);
+    EvalResult ev2 = evaluate(d, pl);
+    CHECK(ev2.legal);
+    CHECK(ev2.total_hpwl <= before);
+    std::cout << "[PASS] testSmallSolverAndSingleRow (case1 HPWL=" << ev2.total_hpwl << ")\n";
+}
+
 int main() {
     testParseAndEvalCase1();
     testParseCase4Speed();
     testElectrostaticField2D();
     testGlobalPlacerCase2Smoke();
+    testSmallSolverAndSingleRow();
     std::cout << "All unit tests passed!\n";
     return 0;
 }

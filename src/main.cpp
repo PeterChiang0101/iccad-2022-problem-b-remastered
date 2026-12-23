@@ -1,8 +1,10 @@
+#include "placer3d/detailed_placer.hpp"
 #include "placer3d/evaluator.hpp"
 #include "placer3d/global_placer.hpp"
 #include "placer3d/legalizer.hpp"
 #include "placer3d/parser.hpp"
 #include "placer3d/partitioner.hpp"
+#include "placer3d/small_solver.hpp"
 #include "placer3d/terminal_placer.hpp"
 
 #include <chrono>
@@ -59,32 +61,41 @@ int main(int argc, char** argv) {
                         design.dieW(), design.dieH(), cfg.num_threads);
         }
 
-        // Stage 1: True-3D analytical global placement
-        GlobalPlacerParams gp_params;
-        gp_params.seed    = cfg.seed;
-        gp_params.verbose = cfg.verbose;
-        GlobalPlacementState gp_state = runStage1True3D(design, gp_params);
-
-        // Stage 2: Exact utilization-feasible discretization + Geometry-Aware FM/Swap refinement
-        std::vector<Die> inst_die = discretizePartition(design, gp_state, cfg.verbose);
-        PartitionParams part_params;
-        part_params.seed    = cfg.seed;
-        part_params.verbose = cfg.verbose;
-        refinePartitionGeometryAware(design, gp_state, inst_die, part_params);
-
-        // Stage 3: Coupled Bi-Die + Terminal analytical global placement
-        runStage2BiDie(design, inst_die, gp_state, gp_params);
-
-        // Stage 4: Capacity-aware multi-row Abacus legalization
         Placement pl;
-        pl.init(design);
-        pl.inst_die = inst_die;
-        legalizePlacement(design, gp_state, pl, cfg.verbose);
+        if (design.numInsts() <= 16) {
+            pl = solveSmallDesign(design, cfg.seed, cfg.verbose);
+        } else {
+            // Stage 1: True-3D analytical global placement
+            GlobalPlacerParams gp_params;
+            gp_params.seed    = cfg.seed;
+            gp_params.verbose = cfg.verbose;
+            GlobalPlacementState gp_state = runStage1True3D(design, gp_params);
 
-        // Stage 5: Hybrid bonding terminal placement & off-grid refinement
-        TerminalPlacerParams tp_params;
-        tp_params.verbose = cfg.verbose;
-        placeTerminals(design, pl, tp_params);
+            // Stage 2: Exact utilization-feasible discretization + Geometry-Aware FM/Swap refinement
+            std::vector<Die> inst_die = discretizePartition(design, gp_state, cfg.verbose);
+            PartitionParams part_params;
+            part_params.seed    = cfg.seed;
+            part_params.verbose = cfg.verbose;
+            refinePartitionGeometryAware(design, gp_state, inst_die, part_params);
+
+            // Stage 3: Coupled Bi-Die + Terminal analytical global placement
+            runStage2BiDie(design, inst_die, gp_state, gp_params);
+
+            // Stage 4: Capacity-aware multi-row Abacus legalization
+            pl.init(design);
+            pl.inst_die = inst_die;
+            legalizePlacement(design, gp_state, pl, cfg.verbose);
+
+            // Stage 5: Hybrid bonding terminal placement & off-grid refinement
+            TerminalPlacerParams tp_params;
+            tp_params.verbose = cfg.verbose;
+            placeTerminals(design, pl, tp_params);
+
+            // Stage 6: Iterative 3D Detailed Placement & Cross-Die Co-Optimization
+            DetailedPlacerParams dp_params;
+            dp_params.verbose = cfg.verbose;
+            runDetailedPlacement(design, pl, dp_params);
+        }
 
         // Self-check legality and score
         EvalResult eval = evaluate(design, pl);

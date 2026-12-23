@@ -21,6 +21,8 @@ add_library(placer3d_core STATIC
     src/partitioner.cpp
     src/legalizer.cpp
     src/terminal_placer.cpp
+    src/detailed_placer.cpp
+    src/small_solver.cpp
 )
 
 target_include_directories(placer3d_core PUBLIC
