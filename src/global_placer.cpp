@@ -210,6 +210,37 @@ FillerSpec makeFillers(double total_filler_area, double avg_w, double avg_h, int
     return fs;
 }
 
+// Sample a filler center (fx, fy) inside [0.5*fw, W - 0.5*fw] x [0.5*fh, H - 0.5*fh]
+// restricted to the OUTER PERIMETER RING outside the central real-cell expansion box!
+// Prevents filler bubbles from ever getting trapped inside real cells (Gauss's Law).
+template <typename RNG>
+inline void samplePerimeterRing(RNG& rng, double W, double H, double fw, double fh,
+                                double real_area_frac, double& out_x, double& out_y) {
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const double x_lo = std::min(0.5 * W, 0.5 * fw);
+    const double x_hi = std::max(x_lo, W - 0.5 * fw);
+    const double y_lo = std::min(0.5 * H, 0.5 * fh);
+    const double y_hi = std::max(y_lo, H - 0.5 * fh);
+
+    const double s_in = std::sqrt(std::clamp(real_area_frac * 0.82, 0.0, 0.82));
+    const double in_lx = 0.5 * W * (1.0 - s_in);
+    const double in_ux = 0.5 * W * (1.0 + s_in);
+    const double in_ly = 0.5 * H * (1.0 - s_in);
+    const double in_uy = 0.5 * H * (1.0 + s_in);
+
+    for (int tries = 0; tries < 32; ++tries) {
+        const double rx = x_lo + u01(rng) * (x_hi - x_lo);
+        const double ry = y_lo + u01(rng) * (y_hi - y_lo);
+        if (rx < in_lx || rx > in_ux || ry < in_ly || ry > in_uy) {
+            out_x = rx;
+            out_y = ry;
+            return;
+        }
+    }
+    out_x = x_lo + u01(rng) * (x_hi - x_lo);
+    out_y = y_lo + u01(rng) * (y_hi - y_lo);
+}
+
 // Project z in [0, 1]^N so sum(z_i * a_top_i) <= max_top AND sum((1-z_i) * a_bot_i) <= max_bot.
 void projectZFeasible(std::vector<double>& z,
                       const std::vector<double>& a_top,
@@ -262,6 +293,107 @@ void projectZFeasible(std::vector<double>& z,
 }
 
 }  // namespace
+
+CoreRegion computeCoreRegion(const Design& design,
+                             Area req_bot_area,
+                             Area req_top_area,
+                             double core_density) {
+    CoreRegion cr;
+    cr.lx = design.die_lx;
+    cr.ux = design.die_ux;
+    cr.ly = design.die_ly;
+    cr.uy = design.die_uy;
+    cr.row_lo[0] = 0; cr.row_hi[0] = design.rows[0].repeat_cnt;
+    cr.row_lo[1] = 0; cr.row_hi[1] = design.rows[1].repeat_cnt;
+
+    if (core_density <= 0.0 || design.numInsts() <= 32) {
+        cr.active = false;
+        return cr;
+    }
+
+    const double dens = std::clamp(core_density, 0.70, 0.98);
+    const double need_bot = static_cast<double>(req_bot_area) / dens;
+    const double need_top = static_cast<double>(req_top_area) / dens;
+    const double need_max = std::max(need_bot, need_top);
+
+    const Coord max_w = std::min(design.rows[0].row_length, design.rows[1].row_length);
+    const Coord max_h = std::min(design.rows[0].repeat_cnt * design.rows[0].row_height,
+                                 design.rows[1].repeat_cnt * design.rows[1].row_height);
+    const double full_usable_area = static_cast<double>(max_w) * static_cast<double>(max_h);
+
+    if (need_max >= 0.97 * full_usable_area) {
+        cr.active = false;
+        return cr;
+    }
+
+    Coord max_cell_w = 1;
+    for (int32_t i = 0; i < design.numInsts(); ++i) {
+        max_cell_w = std::max({max_cell_w, design.cellW(i, Die::Bottom), design.cellW(i, Die::Top)});
+    }
+
+    // Minimum-perimeter square-ish core [Wc x Hc]
+    const double side = std::sqrt(need_max);
+    const double hc_f = std::min<double>(max_h, std::max(side, need_max / std::max<double>(1.0, max_w)));
+    double wc_f = std::min<double>(max_w, std::max(side, need_max / std::max<double>(1.0, hc_f)));
+    wc_f = std::max<double>(wc_f, std::min<double>(max_w, 4.0 * max_cell_w));
+
+    Coord c_wc = std::min<Coord>(max_w, static_cast<Coord>(std::ceil(wc_f)));
+
+    // Snap vertical intervals cleanly to row counts on both dies, widening c_wc if needed
+    for (int k = 0; k < 2; ++k) {
+        const double need_k = (k == 1) ? need_top : need_bot;
+        const int32_t R = design.rows[k].repeat_cnt;
+        const Coord rh  = design.rows[k].row_height;
+        int32_t min_rows = static_cast<int32_t>(std::ceil(need_k / (static_cast<double>(c_wc) * rh)));
+        if (min_rows > R) {
+            min_rows = R;
+            c_wc = std::min<Coord>(max_w, static_cast<Coord>(std::ceil(need_k / (static_cast<double>(R) * rh))));
+        }
+        min_rows = std::clamp(min_rows, 1, R);
+        const int32_t r_mid = R / 2;
+        int32_t r0 = std::max(0, r_mid - min_rows / 2);
+        int32_t r1 = std::min(R, r0 + min_rows);
+        r0 = std::max(0, r1 - min_rows);
+        cr.row_lo[k] = r0;
+        cr.row_hi[k] = r1;
+    }
+
+    // Keep CoreBox strictly square-ish (never flatten H below W when W widens for cell slack!)
+    for (int k = 0; k < 2; ++k) {
+        const double raw_k = static_cast<double>((k == 1) ? req_top_area : req_bot_area);
+        const Coord rh = design.rows[k].row_height;
+        const int32_t R = design.rows[k].repeat_cnt;
+        Coord max_wk = 1;
+        for (int32_t i = 0; i < design.numInsts(); ++i) {
+            max_wk = std::max(max_wk, design.cellW(i, (k == 1) ? Die::Top : Die::Bottom));
+        }
+        int32_t num_r = cr.row_hi[k] - cr.row_lo[k];
+        const double avg_row_used_w = raw_k / (std::max(1, num_r) * static_cast<double>(rh));
+        const Coord min_safe_w = static_cast<Coord>(std::ceil(avg_row_used_w + 2.0 * max_wk));
+        if (c_wc < min_safe_w && c_wc < max_w) {
+            c_wc = std::min(max_w, min_safe_w);
+        }
+        // Keep height at least min(max_h, c_wc) if needed so aspect ratio stays ~1:1
+        const double target_h = std::max(static_cast<double>(num_r) * rh,
+                                         std::min<double>(max_h, ((k == 1) ? need_top : need_bot) / std::max<double>(1.0, c_wc)));
+        int32_t min_rows = std::clamp(static_cast<int32_t>(std::ceil(target_h / rh)), 1, R);
+        const int32_t r_mid = R / 2;
+        int32_t r0 = std::max(0, r_mid - min_rows / 2);
+        int32_t r1 = std::min(R, r0 + min_rows);
+        r0 = std::max(0, r1 - min_rows);
+        cr.row_lo[k] = r0;
+        cr.row_hi[k] = r1;
+    }
+    const Coord sx = std::max(design.rows[0].start_x, design.rows[1].start_x);
+    cr.lx = sx + (max_w - c_wc) / 2;
+    cr.ux = cr.lx + c_wc;
+    cr.ly = std::min(design.rows[0].start_y + cr.row_lo[0] * design.rows[0].row_height,
+                     design.rows[1].start_y + cr.row_lo[1] * design.rows[1].row_height);
+    cr.uy = std::max(design.rows[0].start_y + cr.row_hi[0] * design.rows[0].row_height,
+                     design.rows[1].start_y + cr.row_hi[1] * design.rows[1].row_height);
+    cr.active = true;
+    return cr;
+}
 
 GlobalPlacementState runStage1True3D(const Design& design,
                                      const GlobalPlacerParams& params) {
@@ -419,12 +551,12 @@ GlobalPlacementState runStage1True3D(const Design& design,
         y[i] = std::clamp(0.5 * H + u_small(rng) * H, 0.5 * h_bot[i], H - 0.5 * h_bot[i]);
     }
     for (int32_t k = 0; k < NT; ++k) {
-        x[N + k] = f_hwt + u_unit(rng) * std::max(0.0, W - 2.0 * f_hwt);
-        y[N + k] = f_hht + u_unit(rng) * std::max(0.0, H - 2.0 * f_hht);
+        samplePerimeterRing(rng, W, H, 2.0 * f_hwt, 2.0 * f_hht,
+                            est_top_area / std::max(1e-12, die_area), x[N + k], y[N + k]);
     }
     for (int32_t k = 0; k < NB; ++k) {
-        x[N + NT + k] = f_hwb + u_unit(rng) * std::max(0.0, W - 2.0 * f_hwb);
-        y[N + NT + k] = f_hhb + u_unit(rng) * std::max(0.0, H - 2.0 * f_hhb);
+        samplePerimeterRing(rng, W, H, 2.0 * f_hwb, 2.0 * f_hhb,
+                            est_bot_area / std::max(1e-12, die_area), x[N + NT + k], y[N + NT + k]);
     }
     projectZFeasible(z, a_top, a_bot, max_area_top, max_area_bot);
 
@@ -472,8 +604,9 @@ GlobalPlacementState runStage1True3D(const Design& design,
     // Evaluate WL + Density gradients at (cx, cy, cz)
     double cur_hpwl = 0.0, cur_ovf_top = 1.0, cur_ovf_bot = 1.0;
     double lambda_den = 0.0;
-    const double base_gamma_xy = 1.4 * params.gamma_scale * bw;  // With 10^(0.5*coef): 4.4*s*bw -> 0.44*s*bw
-    double gamma_xy = base_gamma_xy;
+    const double gamma_min_xy = 0.40 * params.gamma_scale * bw;
+    const double gamma_max_xy = std::max(4.2 * params.gamma_scale * bw, 0.020 * params.gamma_scale);
+    double gamma_xy = gamma_max_xy;
     const double gamma_z = 0.12;
     const double z_wl_w = params.z_wl_weight;
 
@@ -685,27 +818,28 @@ GlobalPlacementState runStage1True3D(const Design& design,
         const double ovf_now = std::max(cur_ovf_top, cur_ovf_bot);
         const double bin_ramp = std::clamp((0.35 - ovf_now) / 0.25, 0.0, 1.0);
         const double z_bin_w = params.z_bin_weight * bin_ramp;
+        const double den_pre_scale = std::max(0.008, 1.5 * gamma_xy);
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double avg_a = cz[i] * a_top[i] + (1.0 - cz[i]) * a_bot[i];
-            const double pre_xy = 1.0 / std::max(1.0, wl_precond[i] + lam * avg_a * 4.0);
+            const double pre_xy = 1.0 / std::max(1.0, wl_precond[i] + lam * avg_a * den_pre_scale);
             out_gx[i] = (wl_gx[i] + lam * den_gx[i]) * pre_xy;
             out_gy[i] = (wl_gy[i] + lam * den_gy[i]) * pre_xy;
 
             // Binarity term: z_bin_w * d/dz [z(1-z)] = z_bin_w * (1 - 2z)
             const double bin_g = z_bin_w * (1.0 - 2.0 * cz[i]);
-            const double pre_z = 1.0 / std::max(1.0, wl_precond[i] * z_wl_w + lam * (a_top[i] + a_bot[i]) * 2.0);
+            const double pre_z = 1.0 / std::max(1.0, wl_precond[i] * z_wl_w + lam * (a_top[i] + a_bot[i]) * den_pre_scale);
             out_gz[i] = (wl_gz[i] + lam * den_gz[i] + bin_g) * pre_z;
         }
 #pragma omp parallel for schedule(static) if (NT + NB > 1000)
         for (int32_t k = 0; k < NT; ++k) {
-            const double pre = 1.0 / std::max(1e-6, lam * f_at * 4.0);
+            const double pre = 1.0 / std::max(1.0, lam * f_at * den_pre_scale);
             out_gx[N + k] = (lam * den_gx[N + k]) * pre;
             out_gy[N + k] = (lam * den_gy[N + k]) * pre;
         }
 #pragma omp parallel for schedule(static) if (NT + NB > 1000)
         for (int32_t k = 0; k < NB; ++k) {
-            const double pre = 1.0 / std::max(1e-6, lam * f_ab * 4.0);
+            const double pre = 1.0 / std::max(1.0, lam * f_ab * den_pre_scale);
             out_gx[N + NT + k] = (lam * den_gx[N + NT + k]) * pre;
             out_gy[N + NT + k] = (lam * den_gy[N + NT + k]) * pre;
         }
@@ -732,10 +866,10 @@ GlobalPlacementState runStage1True3D(const Design& design,
     vx = x; vy = y; vz = z;
 
     for (int iter = 1; iter <= params.max_iters_stage1; ++iter) {
-        // Adaptive WA gamma based on current overflow (DREAMPlace: ~4*bw at high ovf -> ~0.4*bw at low ovf)
+        // Smooth DREAMPlace exponential WA gamma schedule across full overflow range
         const double ovf = std::max(cur_ovf_top, cur_ovf_bot);
-        const double coef = std::clamp(20.0 * (ovf - 0.10), -1.0, 1.0);
-        gamma_xy = base_gamma_xy * std::pow(10.0, 0.5 * coef);
+        const double t_ovf = std::clamp((ovf - 0.04) / 0.86, 0.0, 1.0);
+        gamma_xy = gamma_min_xy * std::pow(gamma_max_xy / gamma_min_xy, t_ovf);
 
         evalGrad(vx, vy, vz, lambda_den, false, gx, gy, gz);
 
@@ -754,7 +888,7 @@ GlobalPlacementState runStage1True3D(const Design& design,
         }
         if (dv2 > 1e-24 && dg2 > 1e-24) {
             double lip_step = std::sqrt(dv2 / dg2);
-            step_size = std::clamp(lip_step, 1e-4, 0.04);
+            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, 0.04);
         }
 
         // Nesterov update with smooth late displacement decay
@@ -845,10 +979,30 @@ void runStage2BiDie(const Design& design,
     const int32_t M = design.numNets();
     const int32_t P = design.numPins();
 
-    const double S = 1.0 / static_cast<double>(std::max(design.dieW(), design.dieH()));
-    const double W = design.dieW() * S;
-    const double H = design.dieH() * S;
-    const double die_area = W * H;
+    Area raw_area_top = 0, raw_area_bot = 0;
+    for (int32_t i = 0; i < N; ++i) {
+        if (inst_die[i] == Die::Top) raw_area_top += design.cellArea(i, Die::Top);
+        else raw_area_bot += design.cellArea(i, Die::Bottom);
+    }
+    const CoreRegion core = computeCoreRegion(design, raw_area_bot, raw_area_top, params.core_density);
+    state.core = core;
+
+    const Coord origin_x = core.lx;
+    const Coord origin_y = core.ly;
+    const Coord core_w   = core.ux - core.lx;
+    const Coord core_h   = core.uy - core.ly;
+
+    const double S = 1.0 / static_cast<double>(std::max(core_w, core_h));
+    const double W = core_w * S;
+    const double H = core_h * S;
+    const double die_area = W * H;  // Normalized active core area
+
+    if (params.verbose && core.active) {
+        std::printf("  [CoreBox] [%d,%d]x[%d,%d] (%dx%d vs die %dx%d, area=%.1f%%)\n",
+                    core.lx, core.ux, core.ly, core.uy, core_w, core_h,
+                    design.dieW(), design.dieH(),
+                    100.0 * (static_cast<double>(core_w) * core_h) / static_cast<double>(design.dieArea()));
+    }
 
     const int nx = chooseBinDim(N, params.bin_dim_override);
     const int ny = nx;
@@ -930,10 +1084,10 @@ void runStage2BiDie(const Design& design,
     const double t_hw = 0.5 * t_sw;
     const double t_hh = 0.5 * t_sh;
     const double t_sc = t_area / (t_sw * t_sh);
-    const double t_minx = (design.termMinX() - design.die_lx) * S;
-    const double t_maxx = (design.termMaxX() - design.die_lx) * S;
-    const double t_miny = (design.termMinY() - design.die_ly) * S;
-    const double t_maxy = (design.termMaxY() - design.die_ly) * S;
+    const double t_minx = (design.termMinX() - origin_x) * S;
+    const double t_maxx = (design.termMaxX() - origin_x) * S;
+    const double t_miny = (design.termMinY() - origin_y) * S;
+    const double t_maxy = (design.termMaxY() - origin_y) * S;
 
     const double target_den = params.target_density;
     const int max_fillers = std::max(256, std::min(N, 60000));
@@ -991,8 +1145,8 @@ void runStage2BiDie(const Design& design,
         }
     } else {
         for (int32_t i = 0; i < N; ++i) {
-            x[i] = std::clamp((state.x[i] - design.die_lx) * S, 0.5 * cw[i], W - 0.5 * cw[i]);
-            y[i] = std::clamp((state.y[i] - design.die_ly) * S, 0.5 * ch[i], H - 0.5 * ch[i]);
+            x[i] = std::clamp((state.x[i] - origin_x) * S, 0.5 * cw[i], W - 0.5 * cw[i]);
+            y[i] = std::clamp((state.y[i] - origin_y) * S, 0.5 * ch[i], H - 0.5 * ch[i]);
         }
     }
     // Initialize crossing terminals at midpoint of top & bottom net pin centroids
@@ -1009,17 +1163,21 @@ void runStage2BiDie(const Design& design,
         x[off_term + c] = std::clamp(sx / std::max(1, cnt), t_minx, t_maxx);
         y[off_term + c] = std::clamp(sy / std::max(1, cnt), t_miny, t_maxy);
     }
+    // Initialize fillers strictly in the OUTER PERIMETER RING (prevents Swiss-cheese center bubbles!)
     for (int32_t k = 0; k < NT; ++k) {
-        x[off_ftop + k] = 0.5 * fspec_top.w + u_unit(rng) * std::max(0.0, W - fspec_top.w);
-        y[off_ftop + k] = 0.5 * fspec_top.h + u_unit(rng) * std::max(0.0, H - fspec_top.h);
+        samplePerimeterRing(rng, W, H, fspec_top.w, fspec_top.h,
+                            real_area_top / std::max(1e-12, die_area),
+                            x[off_ftop + k], y[off_ftop + k]);
     }
     for (int32_t k = 0; k < NB; ++k) {
-        x[off_fbot + k] = 0.5 * fspec_bot.w + u_unit(rng) * std::max(0.0, W - fspec_bot.w);
-        y[off_fbot + k] = 0.5 * fspec_bot.h + u_unit(rng) * std::max(0.0, H - fspec_bot.h);
+        samplePerimeterRing(rng, W, H, fspec_bot.w, fspec_bot.h,
+                            real_area_bot / std::max(1e-12, die_area),
+                            x[off_fbot + k], y[off_fbot + k]);
     }
     for (int32_t k = 0; k < NF; ++k) {
-        x[off_fterm + k] = 0.5 * fspec_term.w + u_unit(rng) * std::max(0.0, W - fspec_term.w);
-        y[off_fterm + k] = 0.5 * fspec_term.h + u_unit(rng) * std::max(0.0, H - fspec_term.h);
+        samplePerimeterRing(rng, W, H, fspec_term.w, fspec_term.h,
+                            real_term_area / std::max(1e-12, die_area),
+                            x[off_fterm + k], y[off_fterm + k]);
     }
 
     auto clampAll = [&](std::vector<double>& cx, std::vector<double>& cy) {
@@ -1068,8 +1226,9 @@ void runStage2BiDie(const Design& design,
 
     double cur_hpwl = 0.0, cur_ovf_top = 1.0, cur_ovf_bot = 1.0, cur_ovf_term = 0.0;
     double lam_top = 0.0, lam_bot = 0.0, lam_term = 0.0;
-    const double base_gamma = 1.2 * params.gamma_scale * bw;  // With 10^(0.5*coef): 3.8*s*bw -> 0.38*s*bw
-    double gamma = base_gamma;
+    const double gamma_min_s2 = 0.36 * params.gamma_scale * bw;
+    const double gamma_max_s2 = std::max(3.8 * params.gamma_scale * bw, 0.018 * params.gamma_scale);
+    double gamma = gamma_max_s2;
 
     auto evalGrad = [&](const std::vector<double>& cx,
                         const std::vector<double>& cy,
@@ -1361,36 +1520,37 @@ void runStage2BiDie(const Design& design,
             lam_term = use_term_field ? (params.term_den_scale * r0 * wm / std::max(1e-18, dm)) : 0.0;
         }
 
-        // 5. Combine + preconditioning
+        // 5. Combine + scale-invariant diagonal preconditioning
+        const double den_pre_scale = std::max(0.008, 1.5 * gamma);
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double lam = (inst_die[i] == Die::Top) ? lam_top : lam_bot;
-            const double pre = 1.0 / std::max(1.0, wl_precond[i] + lam * ca[i] * 4.0);
+            const double pre = 1.0 / std::max(1.0, wl_precond[i] + lam * ca[i] * den_pre_scale);
             out_gx[i] = (wl_gx[i] + lam * den_gx[i]) * pre;
             out_gy[i] = (wl_gy[i] + lam * den_gy[i]) * pre;
         }
 #pragma omp parallel for schedule(static) if (C > 1000)
         for (int32_t c = 0; c < C; ++c) {
-            const double pre = 1.0 / std::max(2.0, 2.0 + lam_term * t_area * 4.0);
+            const double pre = 1.0 / std::max(2.0, 2.0 + lam_term * t_area * den_pre_scale);
             out_gx[off_term + c] = (wl_gx[off_term + c] + lam_term * den_gx[off_term + c]) * pre;
             out_gy[off_term + c] = (wl_gy[off_term + c] + lam_term * den_gy[off_term + c]) * pre;
         }
 #pragma omp parallel for schedule(static) if (NT > 1000)
         for (int32_t k = 0; k < NT; ++k) {
-            const double pre = 1.0 / std::max(1e-6, lam_top * ft_a * 4.0);
+            const double pre = 1.0 / std::max(1.0, lam_top * ft_a * den_pre_scale);
             out_gx[off_ftop + k] = (lam_top * den_gx[off_ftop + k]) * pre;
             out_gy[off_ftop + k] = (lam_top * den_gy[off_ftop + k]) * pre;
         }
 #pragma omp parallel for schedule(static) if (NB > 1000)
         for (int32_t k = 0; k < NB; ++k) {
-            const double pre = 1.0 / std::max(1e-6, lam_bot * fb_a * 4.0);
+            const double pre = 1.0 / std::max(1.0, lam_bot * fb_a * den_pre_scale);
             out_gx[off_fbot + k] = (lam_bot * den_gx[off_fbot + k]) * pre;
             out_gy[off_fbot + k] = (lam_bot * den_gy[off_fbot + k]) * pre;
         }
         if (use_term_field) {
 #pragma omp parallel for schedule(static) if (NF > 1000)
             for (int32_t k = 0; k < NF; ++k) {
-                const double pre = 1.0 / std::max(1e-6, lam_term * fm_a * 4.0);
+                const double pre = 1.0 / std::max(1.0, lam_term * fm_a * den_pre_scale);
                 out_gx[off_fterm + k] = (lam_term * den_gx[off_fterm + k]) * pre;
                 out_gy[off_fterm + k] = (lam_term * den_gy[off_fterm + k]) * pre;
             }
@@ -1420,8 +1580,8 @@ void runStage2BiDie(const Design& design,
 
     for (int iter = 1; iter <= params.max_iters_stage2; ++iter) {
         const double ovf = std::max(cur_ovf_top, cur_ovf_bot);
-        const double coef = std::clamp(20.0 * (ovf - 0.10), -1.0, 1.0);
-        gamma = base_gamma * std::pow(10.0, 0.5 * coef);
+        const double t_ovf = std::clamp((ovf - 0.04) / 0.86, 0.0, 1.0);
+        gamma = gamma_min_s2 * std::pow(gamma_max_s2 / gamma_min_s2, t_ovf);
 
         evalGrad(vx, vy, false, gx, gy);
 
@@ -1436,7 +1596,8 @@ void runStage2BiDie(const Design& design,
             dg2 += dgx * dgx + dgy * dgy;
         }
         if (dv2 > 1e-24 && dg2 > 1e-24) {
-            step_size = std::clamp(std::sqrt(dv2 / dg2), 1e-4, 0.035);
+            const double lip_step = std::sqrt(dv2 / dg2);
+            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, 0.035);
         }
 
         const double ak_next = 0.5 * (1.0 + std::sqrt(1.0 + 4.0 * ak * ak));
@@ -1495,19 +1656,97 @@ void runStage2BiDie(const Design& design,
         }
     }
 
+    // Stationary Ultra-Sharp Local Polish Tail: freeze lambda, sharpen gamma to pin-level (0.20*bw),
+    // and run damped momentum steps so cells settle cleanly into exact local equilibrium.
+    if (params.polish_iters > 0) {
+        vx = x;
+        vy = y;
+        const double ovf_cap = std::max(std::max(cur_ovf_top, cur_ovf_bot) + 0.004,
+                                        params.stop_overflow + 0.005);
+        gamma = 0.20 * params.gamma_scale * bw;
+        std::vector<double> best_x = x, best_y = y;
+        double best_polish_score = std::numeric_limits<double>::infinity();
+
+        for (int p_iter = 1; p_iter <= params.polish_iters; ++p_iter) {
+            evalGrad(vx, vy, false, gx, gy);
+
+            const double ovf = std::max(cur_ovf_top, cur_ovf_bot);
+            if (ovf <= ovf_cap && cur_hpwl < best_polish_score) {
+                best_polish_score = cur_hpwl;
+                best_x = vx;
+                best_y = vy;
+            }
+            if (cur_ovf_top > params.stop_overflow) lam_top *= 1.015;
+            if (cur_ovf_bot > params.stop_overflow) lam_bot *= 1.015;
+
+            double dv2 = 0.0, dg2 = 0.0;
+#pragma omp parallel for reduction(+ : dv2, dg2) schedule(static) if (N + C > 2000)
+            for (int32_t i = 0; i < N + C; ++i) {
+                const double dx = vx[i] - x_prev[i];
+                const double dy = vy[i] - y_prev[i];
+                const double dgx = gx[i] - gx_prev[i];
+                const double dgy = gy[i] - gy_prev[i];
+                dv2 += dx * dx + dy * dy;
+                dg2 += dgx * dgx + dgy * dgy;
+            }
+            if (dv2 > 1e-24 && dg2 > 1e-24) {
+                step_size = std::clamp(std::sqrt(dv2 / dg2), 1e-4, 0.008);
+            } else {
+                step_size = 0.003;
+            }
+
+            std::vector<double> x_next(total_objs), y_next(total_objs);
+            const double max_disp = 0.003;
+#pragma omp parallel for schedule(static) if (total_objs > 2000)
+            for (int32_t i = 0; i < total_objs; ++i) {
+                double dx = -step_size * gx[i];
+                double dy = -step_size * gy[i];
+                const double norm = std::hypot(dx, dy);
+                if (norm > max_disp) {
+                    const double sc = max_disp / norm;
+                    dx *= sc;
+                    dy *= sc;
+                }
+                x_next[i] = vx[i] + dx;
+                y_next[i] = vy[i] + dy;
+            }
+            clampAll(x_next, y_next);
+
+            x_prev = vx; y_prev = vy;
+            gx_prev = gx; gy_prev = gy;
+
+            const double damp_beta = 0.45;
+#pragma omp parallel for schedule(static) if (total_objs > 2000)
+            for (int32_t i = 0; i < total_objs; ++i) {
+                vx[i] = x_next[i] + damp_beta * (x_next[i] - x[i]);
+                vy[i] = y_next[i] + damp_beta * (y_next[i] - y[i]);
+            }
+            clampAll(vx, vy);
+            x.swap(x_next);
+            y.swap(y_next);
+        }
+        if (best_polish_score < std::numeric_limits<double>::infinity()) {
+            x.swap(best_x);
+            y.swap(best_y);
+        }
+        if (params.verbose) {
+            std::printf("  [Stage2-Polish] best_HPWL=%.0f\n", best_polish_score);
+        }
+    }
+
     // Write back unnormalized continuous coordinates
     state.x.resize(N);
     state.y.resize(N);
     for (int32_t i = 0; i < N; ++i) {
-        state.x[i] = design.die_lx + x[i] / S;
-        state.y[i] = design.die_ly + y[i] / S;
+        state.x[i] = origin_x + x[i] / S;
+        state.y[i] = origin_y + y[i] / S;
     }
     state.tx.assign(M, 0.5 * (design.die_lx + design.die_ux));
     state.ty.assign(M, 0.5 * (design.die_ly + design.die_uy));
     for (int32_t c = 0; c < C; ++c) {
         const int32_t n = cross_nets[c];
-        state.tx[n] = design.die_lx + x[off_term + c] / S;
-        state.ty[n] = design.die_ly + y[off_term + c] / S;
+        state.tx[n] = origin_x + x[off_term + c] / S;
+        state.ty[n] = origin_y + y[off_term + c] / S;
     }
 }
 
@@ -1517,9 +1756,29 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     const int32_t M = design.numNets();
     const int32_t P = design.numPins();
 
-    const double S = 1.0 / static_cast<double>(std::max(design.dieW(), design.dieH()));
-    const double W = design.dieW() * S;
-    const double H = design.dieH() * S;
+    // Estimate Top & Bottom areas to define the exact compact square core window!
+    double sum_top = 0.0, sum_bot = 0.0;
+    for (int32_t i = 0; i < N; ++i) {
+        sum_top += static_cast<double>(design.cellArea(i, Die::Top));
+        sum_bot += static_cast<double>(design.cellArea(i, Die::Bottom));
+    }
+    const double die_a_raw = static_cast<double>(design.dieArea());
+    const double f_max = std::min(1.0, (design.max_util[1] / 100.0) * die_a_raw / std::max(1.0, sum_top));
+    const double f_min = std::max(0.0, 1.0 - (design.max_util[0] / 100.0) * die_a_raw / std::max(1.0, sum_bot));
+    const double f_est = (sum_top < sum_bot) ? (f_min + 0.85 * (f_max - f_min)) : 0.5 * (f_min + f_max);
+
+    const Area est_top_raw = static_cast<Area>(f_est * sum_top);
+    const Area est_bot_raw = static_cast<Area>((1.0 - f_est) * sum_bot);
+    const CoreRegion core = computeCoreRegion(design, est_bot_raw, est_top_raw, params.core_density);
+
+    const Coord origin_x = core.lx;
+    const Coord origin_y = core.ly;
+    const Coord core_w   = core.ux - core.lx;
+    const Coord core_h   = core.uy - core.ly;
+
+    const double S = 1.0 / static_cast<double>(std::max(core_w, core_h));
+    const double W = core_w * S;
+    const double H = core_h * S;
     const double die_area = W * H;
 
     const int nx = chooseBinDim(N, params.bin_dim_override);
@@ -1534,20 +1793,9 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     const double min_stretch_w = std::sqrt(2.0) * bw;
     const double min_stretch_h = std::sqrt(2.0) * bh;
 
-    // Effective 3D-shrunk cell sizes: scale average cell area so total effective area
-    // matches max(top_util, bot_util) (compact 3D footprint in 2D!)
-    double sum_top = 0.0, sum_bot = 0.0;
-    for (int32_t i = 0; i < N; ++i) {
-        sum_top += static_cast<double>(design.cellArea(i, Die::Top));
-        sum_bot += static_cast<double>(design.cellArea(i, Die::Bottom));
-    }
-    const double die_a_raw = static_cast<double>(design.dieArea());
-    const double f_max = std::min(1.0, (design.max_util[1] / 100.0) * die_a_raw / std::max(1.0, sum_top));
-    const double f_min = std::max(0.0, 1.0 - (design.max_util[0] / 100.0) * die_a_raw / std::max(1.0, sum_bot));
-    const double f_est = (sum_top < sum_bot) ? (f_min + 0.85 * (f_max - f_min)) : 0.5 * (f_min + f_max);
-
-    const double avg_util_est = 0.5 * ((f_est * sum_top + (1.0 - f_est) * sum_bot) / die_a_raw);
-    const double target_2d_area = std::clamp(avg_util_est, 0.55, 0.85) * die_area;
+    // Inside the compact core, scale effective 3D cells to fill ~95% of the core!
+    // Almost ZERO fillers needed -> 100% solid, bubble-free global 2D topology!
+    const double target_2d_area = (core.active ? 0.90 : std::clamp(0.5 * ((est_top_raw + est_bot_raw) / die_a_raw), 0.55, 0.88)) * die_area;
 
     std::vector<double> cw(N), ch(N), ca(N), chw(N), chh(N), csc(N);
     double raw_eff_area = 0.0;
@@ -1618,8 +1866,9 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
         y[i] = std::clamp(0.5 * H + u_small(rng) * H, 0.5 * ch[i], H - 0.5 * ch[i]);
     }
     for (int32_t k = 0; k < NF; ++k) {
-        x[N + k] = 0.5 * fspec.w + u_unit(rng) * std::max(0.0, W - fspec.w);
-        y[N + k] = 0.5 * fspec.h + u_unit(rng) * std::max(0.0, H - fspec.h);
+        samplePerimeterRing(rng, W, H, fspec.w, fspec.h,
+                            real_area / std::max(1e-12, die_area),
+                            x[N + k], y[N + k]);
     }
 
     auto clampAll = [&](std::vector<double>& cx, std::vector<double>& cy) {
@@ -1644,8 +1893,9 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     std::vector<double> den_gx(total_objs, 0.0), den_gy(total_objs, 0.0);
 
     double cur_hpwl = 0.0, cur_ovf = 1.0, lam = 0.0;
-    const double base_gamma = 1.2 * params.gamma_scale * bw;  // With 10^(0.5*coef): 3.8*s*bw -> 0.38*s*bw
-    double gamma = base_gamma;
+    const double gamma_min_s1 = 0.36 * params.gamma_scale * bw;
+    const double gamma_max_s1 = std::max(3.8 * params.gamma_scale * bw, 0.020 * params.gamma_scale);
+    double gamma = gamma_max_s1;
 
     auto evalGrad = [&](const std::vector<double>& cx,
                         const std::vector<double>& cy,
@@ -1768,15 +2018,16 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
             lam = params.init_den_ratio * wn / std::max(1e-18, dn);
         }
 
+        const double den_pre_scale = std::max(0.008, 1.5 * gamma);
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
-            const double pre = 1.0 / std::max(1.0, wl_precond[i] + lam * ca[i] * 4.0);
+            const double pre = 1.0 / std::max(1.0, wl_precond[i] + lam * ca[i] * den_pre_scale);
             out_gx[i] = (wl_gx[i] + lam * den_gx[i]) * pre;
             out_gy[i] = (wl_gy[i] + lam * den_gy[i]) * pre;
         }
 #pragma omp parallel for schedule(static) if (NF > 1000)
         for (int32_t k = 0; k < NF; ++k) {
-            const double pre = 1.0 / std::max(1e-6, lam * f_a * 4.0);
+            const double pre = 1.0 / std::max(1.0, lam * f_a * den_pre_scale);
             out_gx[N + k] = (lam * den_gx[N + k]) * pre;
             out_gy[N + k] = (lam * den_gy[N + k]) * pre;
         }
@@ -1804,8 +2055,8 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     vx = x; vy = y;
 
     for (int iter = 1; iter <= params.max_iters_stage1; ++iter) {
-        const double coef = std::clamp(20.0 * (cur_ovf - 0.10), -1.0, 1.0);
-        gamma = base_gamma * std::pow(10.0, 0.5 * coef);
+        const double t_ovf = std::clamp((cur_ovf - 0.04) / 0.86, 0.0, 1.0);
+        gamma = gamma_min_s1 * std::pow(gamma_max_s1 / gamma_min_s1, t_ovf);
 
         evalGrad(vx, vy, false, gx, gy);
 
@@ -1820,7 +2071,8 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
             dg2 += dgx * dgx + dgy * dgy;
         }
         if (dv2 > 1e-24 && dg2 > 1e-24) {
-            step_size = std::clamp(std::sqrt(dv2 / dg2), 1e-4, 0.04);
+            const double lip_step = std::sqrt(dv2 / dg2);
+            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, 0.04);
         }
 
         const double ak_next = 0.5 * (1.0 + std::sqrt(1.0 + 4.0 * ak * ak));
@@ -1876,14 +2128,15 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     }
 
     GlobalPlacementState out;
+    out.core = core;
     out.x.resize(N);
     out.y.resize(N);
     out.z.assign(N, f_est);
     out.tx.assign(M, 0.5 * (design.die_lx + design.die_ux));
     out.ty.assign(M, 0.5 * (design.die_ly + design.die_uy));
     for (int32_t i = 0; i < N; ++i) {
-        out.x[i] = design.die_lx + x[i] / S;
-        out.y[i] = design.die_ly + y[i] / S;
+        out.x[i] = origin_x + x[i] / S;
+        out.y[i] = origin_y + y[i] / S;
     }
     return out;
 }

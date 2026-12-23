@@ -76,8 +76,8 @@ Placement runSingleStrategy(const Design& design, const StrategySpec& spec, bool
         refinePartitionGeometryAware(design, gp_state, inst_die, pp);
         GlobalPlacerParams gp_polish = gp;
         gp_polish.stage2_fresh_start = false;
-        gp_polish.stage2_warm_den    = 0.04;
-        gp_polish.max_iters_stage2   = 250;
+        gp_polish.stage2_warm_den    = 0.06;
+        gp_polish.max_iters_stage2   = 420;
         runStage2BiDie(design, inst_die, gp_state, gp_polish);
     }
 

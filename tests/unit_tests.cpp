@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <omp.h>
 #include <random>
 #include <stdexcept>
 
@@ -174,6 +175,7 @@ static void testSmallSolverAndSingleRow() {
 }
 
 int main() {
+    omp_set_num_threads(8);
     testParseAndEvalCase1();
     testParseCase4Speed();
     testElectrostaticField2D();

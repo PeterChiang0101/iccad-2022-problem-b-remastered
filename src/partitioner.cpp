@@ -257,13 +257,17 @@ std::vector<Die> localBinPinDensityPartition(const Design& design,
     const double target_frac = std::clamp(static_cast<double>(target_pri_global) / std::max(1.0, sum_pri), 0.1, 0.95);
 
     const int B = std::max(2, std::min(bin_dim, static_cast<int>(std::sqrt(std::max(1, N)) / 2)));
-    const double bw = static_cast<double>(design.dieW()) / B;
-    const double bh = static_cast<double>(design.dieH()) / B;
+    const double box_lx = state.core.active ? static_cast<double>(state.core.lx) : static_cast<double>(design.die_lx);
+    const double box_ly = state.core.active ? static_cast<double>(state.core.ly) : static_cast<double>(design.die_ly);
+    const double box_w  = state.core.active ? static_cast<double>(state.core.ux - state.core.lx) : static_cast<double>(design.dieW());
+    const double box_h  = state.core.active ? static_cast<double>(state.core.uy - state.core.ly) : static_cast<double>(design.dieH());
+    const double bw = std::max(1.0, box_w / B);
+    const double bh = std::max(1.0, box_h / B);
 
     std::vector<std::vector<int32_t>> bins(static_cast<size_t>(B) * B);
     for (int32_t i = 0; i < N; ++i) {
-        int bx = std::clamp(static_cast<int>((state.x[i] - design.die_lx) / bw), 0, B - 1);
-        int by = std::clamp(static_cast<int>((state.y[i] - design.die_ly) / bh), 0, B - 1);
+        int bx = std::clamp(static_cast<int>((state.x[i] - box_lx) / bw), 0, B - 1);
+        int by = std::clamp(static_cast<int>((state.y[i] - box_ly) / bh), 0, B - 1);
         bins[static_cast<size_t>(by) * B + bx].push_back(i);
     }
 
@@ -331,11 +335,15 @@ void refinePartitionGeometryAware(const Design& design,
     const double tmin_y = design.termMinY();
     const double tmax_y = design.termMaxY();
 
-    // Spatial bin grid for local die density balance & local 2-cell swaps
+    // Spatial bin grid for local die density balance & local 2-cell swaps (over active core!)
     const int B = std::max(2, std::min(params.bin_dim, static_cast<int>(std::sqrt(std::max(1, N)) / 2)));
     const int n_bins = B * B;
-    const double bw = static_cast<double>(design.dieW()) / B;
-    const double bh = static_cast<double>(design.dieH()) / B;
+    const double box_lx = state.core.active ? static_cast<double>(state.core.lx) : static_cast<double>(design.die_lx);
+    const double box_ly = state.core.active ? static_cast<double>(state.core.ly) : static_cast<double>(design.die_ly);
+    const double box_w  = state.core.active ? static_cast<double>(state.core.ux - state.core.lx) : static_cast<double>(design.dieW());
+    const double box_h  = state.core.active ? static_cast<double>(state.core.uy - state.core.ly) : static_cast<double>(design.dieH());
+    const double bw = std::max(1.0, box_w / B);
+    const double bh = std::max(1.0, box_h / B);
     const double bin_area = bw * bh;
 
     std::vector<int32_t> inst_bin(N);
@@ -344,8 +352,8 @@ void refinePartitionGeometryAware(const Design& design,
 
     Area top_area = 0, bot_area = 0;
     for (int32_t i = 0; i < N; ++i) {
-        int bx = std::clamp(static_cast<int>((state.x[i] - design.die_lx) / bw), 0, B - 1);
-        int by = std::clamp(static_cast<int>((state.y[i] - design.die_ly) / bh), 0, B - 1);
+        int bx = std::clamp(static_cast<int>((state.x[i] - box_lx) / bw), 0, B - 1);
+        int by = std::clamp(static_cast<int>((state.y[i] - box_ly) / bh), 0, B - 1);
         int b = by * B + bx;
         inst_bin[i] = b;
         bin_insts[b].push_back(i);

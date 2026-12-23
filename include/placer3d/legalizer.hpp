@@ -7,7 +7,7 @@
 namespace placer3d {
 
 // Legalize all instances on both TopDie and BottomDie using capacity-aware multi-row Abacus
-// with guaranteed overflow repair. Populates pl.inst_x and pl.inst_y (integer, row-aligned, non-overlapping).
+// (testing both Left-to-Right and Right-to-Left orderings within `state.core`) with guaranteed overflow repair.
 void legalizePlacement(const Design& design,
                        const GlobalPlacementState& state,
                        Placement& pl,
@@ -19,6 +19,7 @@ void legalizeSingleDie(const Design& design,
                        const std::vector<double>& target_cx,
                        const std::vector<double>& target_cy,
                        Placement& pl,
-                       bool verbose = false);
+                       bool verbose = false,
+                       const CoreRegion* core = nullptr);
 
 }  // namespace placer3d
