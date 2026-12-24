@@ -1,0 +1,13 @@
+# SHA-256 checksums for external ICCAD 2022 Problem B contest assets
+# These files are excluded from Git (.gitignore) because they are third-party contest assets.
+# Verify your local copies with:
+#   sha256sum -c docs/BENCHMARK_CHECKSUMS.txt
+
+96723deaca63b3c70080b2a8bfb9d9a3c239f9f2132898c1f677c14b5993a574  testcase/public/Problem B_case1_0506.txt
+8ba6ca760762009b7b92c8328b4499ef3e37800819652c617c0d297a6e4e89e2  testcase/public/Problem B_case2_0516.txt
+9a0456c4eead2010dd76c81b3f9d41b4737d7f4258b9effe957f85afbc377fc8  testcase/public/Problem B_case3_0516.txt
+eb70e1107f7746dfa1836dbf8ac3b35c948c90d7aa22c8679ea61563989bbbdc  testcase/public/Problem B_case4_0524.txt
+ce45ca038c19b14ca0d6059131ec71c6decfd959277adc29e25b016d3806e7dd  testcase/hidden/Problem B_case2_hidden.txt
+b699ef3684611804963924a2e85e65304751dd84b8ed96e1dbf84b18e6f926a8  testcase/hidden/Problem B_case3_hidden.txt
+1543fc0b68d0eb3bc982d36e9c7fa2b434b28fc45641c61a307cdb122c45cea2  testcase/hidden/Problem B_case4_hidden.txt
+c6d196db23b42a515590f265fa2a5eb7e2f33e61bcdaa0cd0b2d3477ef4ff910  Problem B_evaluator_0719

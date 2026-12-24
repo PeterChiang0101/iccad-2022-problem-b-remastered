@@ -1,0 +1,12 @@
+{
+  "description": "4-way wirelength model ablation on true3d_direct (single-run 3D FFT + BiHPWL/FDA, no FM/Stage 2) mirroring Table III of Liao et al. (2023, arXiv:2310.07424v2).",
+  "binary_flags": "--mode true3d_direct --ablation <variant> --threads 16 --seed 42",
+  "verification": "OFFICIAL (Problem B_evaluator_0719)",
+  "build_type": "Release (portable, -DENABLE_NATIVE_ARCH=OFF)",
+  "results": [
+    {"case": "case2",        "plain": {"hpwl": 2134264,  "hbts": 325,  "runtime_s": 4.65},  "bihpwl_nofda": {"hpwl": 2250993,  "hbts": 297,  "runtime_s": 4.52},  "plain_fda": {"hpwl": 2137392,  "hbts": 259,  "runtime_s": 4.42},  "bihpwl_fda": {"hpwl": 2069439,  "hbts": 295,  "runtime_s": 4.26}},
+    {"case": "case2_hidden", "plain": {"hpwl": 2743312,  "hbts": 355,  "runtime_s": 4.25},  "bihpwl_nofda": {"hpwl": 2881238,  "hbts": 337,  "runtime_s": 4.39},  "plain_fda": {"hpwl": 2750227,  "hbts": 359,  "runtime_s": 4.53},  "bihpwl_fda": {"hpwl": 2528529,  "hbts": 466,  "runtime_s": 4.35}},
+    {"case": "case3",        "plain": {"hpwl": 32501564, "hbts": 3279, "runtime_s": 55.80}, "bihpwl_nofda": {"hpwl": 32384455, "hbts": 2777, "runtime_s": 46.10}, "plain_fda": {"hpwl": 33509961, "hbts": 4765, "runtime_s": 54.80}, "bihpwl_fda": {"hpwl": 32394626, "hbts": 2726, "runtime_s": 49.26}},
+    {"case": "case3_hidden", "plain": {"hpwl": 28320567, "hbts": 3570, "runtime_s": 46.40}, "bihpwl_nofda": {"hpwl": 28222492, "hbts": 3272, "runtime_s": 53.63}, "plain_fda": {"hpwl": 29332053, "hbts": 3461, "runtime_s": 57.88}, "bihpwl_fda": {"hpwl": 28735110, "hbts": 4184, "runtime_s": 62.88}}
+  ]
+}
