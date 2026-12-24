@@ -244,7 +244,112 @@ HPWL solveLinearAssignment(const std::vector<std::vector<HPWL>>& cost,
 }
 
 // ---------------------------------------------------------------------------
-// Component 2: Optimal Region Moves into Whitespace & Compatible-Width Swaps
+// Minimal Ripple Shift Helpers for Unequal-Width Swaps & Insertions
+// ---------------------------------------------------------------------------
+struct RowShift {
+    int32_t cid;
+    Coord old_x;
+    Coord new_x;
+};
+
+// Try inserting a cell of width `w_new` at position `pos` [0..rsz] on row `r`,
+// shifting at most `max_ripple` cells on each side within [start_x, end_x].
+bool tryRippleInsert(const Design& design, const Placement& pl, const DieRowIndex& ridx,
+                     int32_t r, int32_t pos, Coord w_new, Coord des_x, int max_ripple,
+                     Coord& out_x, std::vector<RowShift>& out_shifts) {
+    const auto& rc = ridx.rows[r];
+    const int32_t rsz = static_cast<int32_t>(rc.size());
+    const int32_t L_idx = std::max(0, pos - max_ripple);
+    const int32_t R_idx = std::min(rsz, pos + max_ripple);
+
+    const Coord wall_L = (L_idx == 0) ? ridx.start_x
+                                      : (pl.inst_x[rc[L_idx - 1]] + design.cellW(rc[L_idx - 1], ridx.die));
+    const Coord wall_R = (R_idx == rsz) ? ridx.end_x : pl.inst_x[rc[R_idx]];
+
+    Coord sum_L = 0;
+    for (int32_t k = L_idx; k < pos; ++k) sum_L += design.cellW(rc[k], ridx.die);
+    Coord sum_R = 0;
+    for (int32_t k = pos; k < R_idx; ++k) sum_R += design.cellW(rc[k], ridx.die);
+
+    const Coord min_x = wall_L + sum_L;
+    const Coord max_x = wall_R - sum_R - w_new;
+    if (min_x > max_x) return false;
+
+    out_x = std::clamp(des_x, min_x, max_x);
+    out_shifts.clear();
+
+    Coord left_lim = out_x;
+    for (int32_t k = pos - 1; k >= L_idx; --k) {
+        const int32_t cid = rc[k];
+        const Coord cw = design.cellW(cid, ridx.die);
+        if (pl.inst_x[cid] + cw <= left_lim) break;
+        const Coord nx = left_lim - cw;
+        out_shifts.push_back(RowShift{cid, pl.inst_x[cid], nx});
+        left_lim = nx;
+    }
+
+    Coord right_lim = out_x + w_new;
+    for (int32_t k = pos; k < R_idx; ++k) {
+        const int32_t cid = rc[k];
+        const Coord cw = design.cellW(cid, ridx.die);
+        if (pl.inst_x[cid] >= right_lim) break;
+        const Coord nx = right_lim;
+        out_shifts.push_back(RowShift{cid, pl.inst_x[cid], nx});
+        right_lim = nx + cw;
+    }
+    return true;
+}
+
+// Try replacing cell at index `p` [0..rsz-1] on row `r` with a cell of width `w_new`,
+// shifting at most `max_ripple` neighbors on each side within [start_x, end_x].
+bool tryRippleReplace(const Design& design, const Placement& pl, const DieRowIndex& ridx,
+                      int32_t r, int32_t p, Coord w_new, Coord des_x, int max_ripple,
+                      Coord& out_x, std::vector<RowShift>& out_shifts) {
+    const auto& rc = ridx.rows[r];
+    const int32_t rsz = static_cast<int32_t>(rc.size());
+    const int32_t L_idx = std::max(0, p - max_ripple);
+    const int32_t R_idx = std::min(rsz - 1, p + max_ripple);
+
+    const Coord wall_L = (L_idx == 0) ? ridx.start_x
+                                      : (pl.inst_x[rc[L_idx - 1]] + design.cellW(rc[L_idx - 1], ridx.die));
+    const Coord wall_R = (R_idx + 1 == rsz) ? ridx.end_x : pl.inst_x[rc[R_idx + 1]];
+
+    Coord sum_L = 0;
+    for (int32_t k = L_idx; k < p; ++k) sum_L += design.cellW(rc[k], ridx.die);
+    Coord sum_R = 0;
+    for (int32_t k = p + 1; k <= R_idx; ++k) sum_R += design.cellW(rc[k], ridx.die);
+
+    const Coord min_x = wall_L + sum_L;
+    const Coord max_x = wall_R - sum_R - w_new;
+    if (min_x > max_x) return false;
+
+    out_x = std::clamp(des_x, min_x, max_x);
+    out_shifts.clear();
+
+    Coord left_lim = out_x;
+    for (int32_t k = p - 1; k >= L_idx; --k) {
+        const int32_t cid = rc[k];
+        const Coord cw = design.cellW(cid, ridx.die);
+        if (pl.inst_x[cid] + cw <= left_lim) break;
+        const Coord nx = left_lim - cw;
+        out_shifts.push_back(RowShift{cid, pl.inst_x[cid], nx});
+        left_lim = nx;
+    }
+
+    Coord right_lim = out_x + w_new;
+    for (int32_t k = p + 1; k <= R_idx; ++k) {
+        const int32_t cid = rc[k];
+        const Coord cw = design.cellW(cid, ridx.die);
+        if (pl.inst_x[cid] >= right_lim) break;
+        const Coord nx = right_lim;
+        out_shifts.push_back(RowShift{cid, pl.inst_x[cid], nx});
+        right_lim = nx + cw;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Component 2: Optimal Region Moves into Whitespace & Ripple-Assisted Swaps
 // ---------------------------------------------------------------------------
 void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                           DieRowIndex& ridx, std::mt19937& rng) {
@@ -256,12 +361,24 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
     }
     std::shuffle(cells.begin(), cells.end(), rng);
 
+    std::vector<Coord> row_used(ridx.R, 0);
+    for (int32_t r = 0; r < ridx.R; ++r) {
+        Coord s = 0;
+        for (int32_t cid : ridx.rows[r]) s += design.cellW(cid, die);
+        row_used[r] = s;
+    }
+    const Coord row_len = ridx.end_x - ridx.start_x;
+
     std::vector<ExtNetBox> ext_boxes;
     std::vector<Coord> xs, ys;
     std::vector<int32_t> net_stamp(design.numNets(), 0);
     int32_t stamp = 0;
     std::vector<int32_t> union_nets;
-    union_nets.reserve(32);
+    union_nets.reserve(64);
+    std::vector<RowShift> shifts_i, shifts_j, best_shifts;
+    shifts_i.reserve(12);
+    shifts_j.reserve(12);
+    best_shifts.reserve(24);
 
     for (int32_t i : cells) {
         buildExtNetBoxes(design, pl, die, i, ext_boxes);
@@ -309,6 +426,9 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
         HPWL best_gain = 0;
         int32_t best_r = -1, best_ins_pos = -1, best_j = -1;
         Coord best_xi = 0, best_xj = 0;
+        best_shifts.clear();
+        const bool outside_opt = (pl.inst_x[i] < opt_lx || pl.inst_x[i] > opt_ux ||
+                                  pl.inst_y[i] < opt_ly || pl.inst_y[i] > opt_uy);
 
         auto evalIAt = [&](Coord nx, Coord ny) -> HPWL {
             HPWL s = 0;
@@ -359,7 +479,7 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                 }
             }
 
-            // 2. Check compatible-width swaps with nearby cells (pos-4 .. pos+4)
+            // 2. Check compatible-width & ripple-assisted unequal-width swaps with nearby cells (pos-4 .. pos+4)
             for (int32_t idx_j = std::max(0, pos - 4); idx_j < std::min(rsz, pos + 5); ++idx_j) {
                 const int32_t j = rc[idx_j];
                 if (j == i) continue;
@@ -367,17 +487,19 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                 Coord j_lo = 0, j_hi = 0;
                 ridx.slotBounds(design, pl, j, j_lo, j_hi);
 
-                // Handle adjacent cells on same row specially
+                const int32_t pi = ridx.inst_pos[i];
                 const bool same_row = (r == r_cur);
-                const bool adj_ij = same_row && (std::abs(ridx.inst_pos[i] - idx_j) == 1);
+                const bool adj_ij = same_row && (std::abs(pi - idx_j) == 1);
                 Coord cand_xi = 0, cand_xj = 0;
+                shifts_i.clear();
+                shifts_j.clear();
+
                 if (adj_ij) {
-                    const int32_t left_id  = (ridx.inst_pos[i] < idx_j) ? i : j;
-                    const int32_t right_id = (ridx.inst_pos[i] < idx_j) ? j : i;
+                    const int32_t left_id  = (pi < idx_j) ? i : j;
+                    const int32_t right_id = (pi < idx_j) ? j : i;
                     const Coord span_lo = (left_id == i) ? i_lo : j_lo;
                     const Coord span_hi = (right_id == i) ? i_hi : j_hi;
                     if (span_hi - span_lo < wi + wj) continue;
-                    // Swapping order: right_id goes left, left_id goes right
                     const Coord orig_l = pl.inst_x[left_id];
                     const Coord base_l = std::clamp(orig_l, span_lo, span_hi - (wi + wj));
                     if (left_id == i) {
@@ -387,23 +509,59 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                         cand_xi = base_l;
                         cand_xj = base_l + wi;
                     }
-                } else {
-                    if (wj > i_hi - i_lo || wi > j_hi - j_lo) continue;
-                    cand_xi = std::clamp(pl.inst_x[j], j_lo, j_hi - wi);
+                } else if (wj <= i_hi - i_lo && wi <= j_hi - j_lo) {
+                    cand_xi = std::clamp(opt_cx, j_lo, j_hi - wi);
                     cand_xj = std::clamp(pl.inst_x[i], i_lo, i_hi - wj);
+                } else {
+                    // Unequal-width swap requiring local neighbor ripple!
+                    if (!outside_opt || idx_j < pos - 3 || idx_j > pos + 3) continue;
+                    if (same_row) {
+                        if (std::abs(pi - idx_j) > 5) continue;
+                        const int32_t a = std::min(pi, idx_j);
+                        const int32_t b = std::max(pi, idx_j);
+                        const Coord span_lo = (a == 0) ? ridx.start_x : (pl.inst_x[rc[a - 1]] + design.cellW(rc[a - 1], die));
+                        const Coord span_hi = (b + 1 == rsz) ? ridx.end_x : pl.inst_x[rc[b + 1]];
+                        Coord sum_ab = 0;
+                        for (int32_t k = a; k <= b; ++k) sum_ab += design.cellW(rc[k], die);
+                        if (span_hi - span_lo < sum_ab) continue;
+                        Coord cur_x = std::clamp(pl.inst_x[rc[a]], span_lo, span_hi - sum_ab);
+                        for (int32_t k = a; k <= b; ++k) {
+                            if (k == pi) {
+                                cand_xj = cur_x;
+                                cur_x += wj;
+                            } else if (k == idx_j) {
+                                cand_xi = cur_x;
+                                cur_x += wi;
+                            } else {
+                                const int32_t mid_c = rc[k];
+                                if (cur_x != pl.inst_x[mid_c]) {
+                                    shifts_i.push_back(RowShift{mid_c, pl.inst_x[mid_c], cur_x});
+                                }
+                                cur_x += design.cellW(mid_c, die);
+                            }
+                        }
+                    } else {
+                        if (row_used[r_cur] - wi + wj > row_len) continue;
+                        if (row_used[r] - wj + wi > row_len) continue;
+                        const Coord des_xj = pl.inst_x[i] + (wi - wj) / 2;
+                        if (!tryRippleReplace(design, pl, ridx, r, idx_j, wi, opt_cx, 4, cand_xi, shifts_j)) continue;
+                        if (!tryRippleReplace(design, pl, ridx, r_cur, pi, wj, des_xj, 4, cand_xj, shifts_i)) continue;
+                    }
                 }
 
-                // Exact delta-HPWL over union of nets of i and j
+                // Exact delta-HPWL over union of nets of i, j, and any rippled neighbors
                 ++stamp;
                 union_nets.clear();
-                for (int32_t k = design.inst_net_start[i]; k < design.inst_net_start[i + 1]; ++k) {
-                    int32_t n = design.inst_nets[k];
-                    if (net_stamp[n] != stamp) { net_stamp[n] = stamp; union_nets.push_back(n); }
-                }
-                for (int32_t k = design.inst_net_start[j]; k < design.inst_net_start[j + 1]; ++k) {
-                    int32_t n = design.inst_nets[k];
-                    if (net_stamp[n] != stamp) { net_stamp[n] = stamp; union_nets.push_back(n); }
-                }
+                auto addCellNets = [&](int32_t cid) {
+                    for (int32_t k = design.inst_net_start[cid]; k < design.inst_net_start[cid + 1]; ++k) {
+                        int32_t n = design.inst_nets[k];
+                        if (net_stamp[n] != stamp) { net_stamp[n] = stamp; union_nets.push_back(n); }
+                    }
+                };
+                addCellNets(i);
+                addCellNets(j);
+                for (const auto& rs : shifts_i) addCellNets(rs.cid);
+                for (const auto& rs : shifts_j) addCellNets(rs.cid);
 
                 HPWL old_h = 0, new_h = 0;
                 for (int32_t n : union_nets) old_h += evalNetOnDie(design, pl, die, n);
@@ -412,9 +570,15 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                 const Coord oj_x = pl.inst_x[j], oj_y = pl.inst_y[j];
                 pl.inst_x[i] = cand_xi; pl.inst_y[i] = oj_y;
                 pl.inst_x[j] = cand_xj; pl.inst_y[j] = oi_y;
+                for (const auto& rs : shifts_i) pl.inst_x[rs.cid] = rs.new_x;
+                for (const auto& rs : shifts_j) pl.inst_x[rs.cid] = rs.new_x;
+
                 for (int32_t n : union_nets) new_h += evalNetOnDie(design, pl, die, n);
+
                 pl.inst_x[i] = oi_x; pl.inst_y[i] = oi_y;
                 pl.inst_x[j] = oj_x; pl.inst_y[j] = oj_y;
+                for (const auto& rs : shifts_i) pl.inst_x[rs.cid] = rs.old_x;
+                for (const auto& rs : shifts_j) pl.inst_x[rs.cid] = rs.old_x;
 
                 const HPWL gain = old_h - new_h;
                 if (gain > best_gain) {
@@ -423,6 +587,9 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                     best_j = j;
                     best_xi = cand_xi;
                     best_xj = cand_xj;
+                    best_shifts.clear();
+                    best_shifts.insert(best_shifts.end(), shifts_i.begin(), shifts_i.end());
+                    best_shifts.insert(best_shifts.end(), shifts_j.begin(), shifts_j.end());
                 }
             }
         }
@@ -431,6 +598,8 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
             if (best_r == r_cur && best_ins_pos == ridx.inst_pos[i]) {
                 pl.inst_x[i] = best_xi;
             } else {
+                row_used[r_cur] -= wi;
+                row_used[best_r] += wi;
                 int32_t adj_pos = best_ins_pos;
                 if (best_r == r_cur && ridx.inst_pos[i] < best_ins_pos) --adj_pos;
                 ridx.removeCell(i);
@@ -440,8 +609,10 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
             }
         } else if (best_kind == MoveKind::Swap) {
             const int32_t j = best_j;
+            const Coord wj = design.cellW(j, die);
             const int32_t ri = ridx.inst_row[i], pi = ridx.inst_pos[i];
             const int32_t rj = ridx.inst_row[j], pj = ridx.inst_pos[j];
+            for (const auto& rs : best_shifts) pl.inst_x[rs.cid] = rs.new_x;
             pl.inst_x[i] = best_xi;
             pl.inst_y[i] = ridx.start_y + rj * ridx.row_h;
             pl.inst_x[j] = best_xj;
@@ -450,6 +621,10 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
             ridx.rows[rj][pj] = i;
             ridx.inst_row[i] = rj; ridx.inst_pos[i] = pj;
             ridx.inst_row[j] = ri; ridx.inst_pos[j] = pi;
+            if (ri != rj) {
+                row_used[ri] += (wj - wi);
+                row_used[rj] += (wi - wj);
+            }
         }
     }
 }
@@ -728,38 +903,49 @@ void runWindowReorderPass(const Design& design, Die die, Placement& pl,
             }
 
             HPWL best_cost = cur_cost;
+            Coord best_anchor = base_x;
             std::iota(perm.begin(), perm.end(), 0);
             bool improved = false;
 
+            Coord anchors[3] = {base_x, left_bound, right_bound - sum_w};
+            int n_anchors = 1;
+            if (anchors[1] != anchors[0]) anchors[n_anchors++] = anchors[1];
+            if ((right_bound - sum_w) != anchors[0] && (right_bound - sum_w) != left_bound) {
+                anchors[n_anchors++] = right_bound - sum_w;
+            }
+
             do {
-                Coord x_cur = base_x;
-                for (int pos = 0; pos < win_k; ++pos) {
-                    const int u = perm[pos];
-                    cand_x[u] = x_cur;
-                    x_cur += cell_w[u];
-                }
-                HPWL c = 0;
-                for (const auto& wn : wnets) {
-                    Coord lx = wn.has_ext ? wn.ext_lx : kInf;
-                    Coord ux = wn.has_ext ? wn.ext_ux : kNInf;
-                    for (const auto& [u, dx] : wn.local_pins) {
-                        const Coord px = cand_x[u] + dx;
-                        if (px < lx) lx = px;
-                        if (px > ux) ux = px;
+                for (int ai = 0; ai < n_anchors; ++ai) {
+                    Coord x_cur = anchors[ai];
+                    for (int pos = 0; pos < win_k; ++pos) {
+                        const int u = perm[pos];
+                        cand_x[u] = x_cur;
+                        x_cur += cell_w[u];
                     }
-                    if (ux >= lx) c += static_cast<HPWL>(ux - lx);
-                }
-                if (c < best_cost) {
-                    best_cost = c;
-                    best_perm = perm;
-                    improved = true;
+                    HPWL c = 0;
+                    for (const auto& wn : wnets) {
+                        Coord lx = wn.has_ext ? wn.ext_lx : kInf;
+                        Coord ux = wn.has_ext ? wn.ext_ux : kNInf;
+                        for (const auto& [u, dx] : wn.local_pins) {
+                            const Coord px = cand_x[u] + dx;
+                            if (px < lx) lx = px;
+                            if (px > ux) ux = px;
+                        }
+                        if (ux >= lx) c += static_cast<HPWL>(ux - lx);
+                    }
+                    if (c < best_cost) {
+                        best_cost = c;
+                        best_perm = perm;
+                        best_anchor = anchors[ai];
+                        improved = true;
+                    }
                 }
             } while (std::next_permutation(perm.begin(), perm.end()));
 
             if (improved) {
                 int32_t orig_ids[8];
                 for (int t = 0; t < win_k; ++t) orig_ids[t] = rc[start + t];
-                Coord x_cur = base_x;
+                Coord x_cur = best_anchor;
                 for (int pos = 0; pos < win_k; ++pos) {
                     const int32_t cid = orig_ids[best_perm[pos]];
                     rc[start + pos] = cid;
@@ -1083,17 +1269,18 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
         freed_nets.clear();
         extra_placed.clear();
 
-        // First identify nets that stop crossing (their terminals are freed)
+        // First identify nets that stop crossing or whose existing terminal is outside new overlap box
         struct NetInfo {
             int32_t n;
-            bool ht, hb;
+            bool ht, hb, try_move_term;
             Coord tlx, tux, tly, tuy, blx, bux, bly, buy;
+            Coord opt_lx, opt_ux, opt_ly, opt_uy;
         };
         std::vector<NetInfo> ninfos;
         ninfos.reserve(aff_nets.size());
 
         for (int32_t n : aff_nets) {
-            NetInfo ni{n, false, false, kInf, kNInf, kInf, kNInf, kInf, kNInf, kInf, kNInf};
+            NetInfo ni{n, false, false, false, kInf, kNInf, kInf, kNInf, kInf, kNInf, kInf, kNInf, 0, 0, 0, 0};
             for (int32_t p = design.net_pin_start[n]; p < design.net_pin_start[n + 1]; ++p) {
                 const auto& np = design.net_pins[p];
                 const Die d = pl.inst_die[np.inst_id];
@@ -1115,11 +1302,32 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
                 }
             }
             const bool new_cross = (ni.ht && ni.hb);
+            if (new_cross) {
+                ni.opt_lx = std::min(std::max(ni.tlx, ni.blx), std::min(ni.tux, ni.bux));
+                ni.opt_ux = std::max(std::max(ni.tlx, ni.blx), std::min(ni.tux, ni.bux));
+                ni.opt_ly = std::min(std::max(ni.tly, ni.bly), std::min(ni.tuy, ni.buy));
+                ni.opt_uy = std::max(std::max(ni.tly, ni.bly), std::min(ni.tuy, ni.buy));
+            }
             if (pl.net_has_term[n] && !new_cross) {
                 freed_nets.push_back(n);
+            } else if (pl.net_has_term[n] && new_cross) {
+                const Coord otx = pl.term_x[n], oty = pl.term_y[n];
+                if (otx < ni.opt_lx || otx > ni.opt_ux || oty < ni.opt_ly || oty > ni.opt_uy) {
+                    ni.try_move_term = true;
+                    freed_nets.push_back(n);
+                }
             }
             ninfos.push_back(ni);
         }
+
+        auto crossCostAt = [](const NetInfo& ni, Coord tx, Coord ty) -> HPWL {
+            const Coord tlx = std::min(ni.tlx, tx), tux = std::max(ni.tux, tx);
+            const Coord tly = std::min(ni.tly, ty), tuy = std::max(ni.tuy, ty);
+            const Coord blx = std::min(ni.blx, tx), bux = std::max(ni.bux, tx);
+            const Coord bly = std::min(ni.bly, ty), buy = std::max(ni.buy, ty);
+            return static_cast<HPWL>(tux - tlx) + static_cast<HPWL>(tuy - tly) +
+                   static_cast<HPWL>(bux - blx) + static_cast<HPWL>(buy - bly);
+        };
 
         out_new_hpwl = 0;
         for (const auto& ni : ninfos) {
@@ -1129,29 +1337,36 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
             Coord tx = pl.term_x[n], ty = pl.term_y[n];
 
             if (!old_cross && new_cross) {
-                const Coord opt_lx = std::min(std::max(ni.tlx, ni.blx), std::min(ni.tux, ni.bux));
-                const Coord opt_ux = std::max(std::max(ni.tlx, ni.blx), std::min(ni.tux, ni.bux));
-                const Coord opt_ly = std::min(std::max(ni.tly, ni.bly), std::min(ni.tuy, ni.buy));
-                const Coord opt_uy = std::max(std::max(ni.tly, ni.bly), std::min(ni.tuy, ni.buy));
-                if (!tindex.findNearbyLegal(pl, (opt_lx + opt_ux) / 2, (opt_ly + opt_uy) / 2,
+                if (!tindex.findNearbyLegal(pl, (ni.opt_lx + ni.opt_ux) / 2, (ni.opt_ly + ni.opt_uy) / 2,
                                             freed_nets, extra_placed, tx, ty)) {
                     return false;
                 }
                 extra_placed.emplace_back(tx, ty);
+            } else if (old_cross && new_cross && ni.try_move_term) {
+                const Coord otx = pl.term_x[n], oty = pl.term_y[n];
+                const bool old_ok = tindex.isLegal(pl, otx, oty, freed_nets, extra_placed);
+                Coord mtx = otx, mty = oty;
+                const bool mov_ok = tindex.findNearbyLegal(pl, (ni.opt_lx + ni.opt_ux) / 2,
+                                                           (ni.opt_ly + ni.opt_uy) / 2,
+                                                           freed_nets, extra_placed, mtx, mty);
+                if (!old_ok && !mov_ok) return false;
+                if (mov_ok && (!old_ok || crossCostAt(ni, mtx, mty) < crossCostAt(ni, otx, oty))) {
+                    tx = mtx;
+                    ty = mty;
+                } else {
+                    tx = otx;
+                    ty = oty;
+                }
+                extra_placed.emplace_back(tx, ty);
             }
 
-            if (old_cross != new_cross) {
+            if (old_cross != new_cross || (new_cross && (tx != pl.term_x[n] || ty != pl.term_y[n]))) {
                 tchanges.push_back(TermChange{n, pl.net_has_term[n], static_cast<uint8_t>(new_cross ? 1 : 0),
                                               pl.term_x[n], pl.term_y[n], tx, ty});
             }
 
             if (new_cross) {
-                const Coord tlx = std::min(ni.tlx, tx), tux = std::max(ni.tux, tx);
-                const Coord tly = std::min(ni.tly, ty), tuy = std::max(ni.tuy, ty);
-                const Coord blx = std::min(ni.blx, tx), bux = std::max(ni.bux, tx);
-                const Coord bly = std::min(ni.bly, ty), buy = std::max(ni.buy, ty);
-                out_new_hpwl += static_cast<HPWL>(tux - tlx) + static_cast<HPWL>(tuy - tly) +
-                                static_cast<HPWL>(bux - blx) + static_cast<HPWL>(buy - bly);
+                out_new_hpwl += crossCostAt(ni, tx, ty);
             } else if (ni.ht) {
                 out_new_hpwl += static_cast<HPWL>(ni.tux - ni.tlx) + static_cast<HPWL>(ni.tuy - ni.tly);
             } else if (ni.hb) {
@@ -1171,11 +1386,34 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
                 pl.term_x[tc.net_id] = tc.new_x;
                 pl.term_y[tc.net_id] = tc.new_y;
                 tindex.insert(tc.net_id, tc.new_x, tc.new_y);
+            } else if (tc.old_has && tc.new_has && (tc.old_x != tc.new_x || tc.old_y != tc.new_y)) {
+                tindex.erase(tc.net_id, tc.old_x, tc.old_y);
+                pl.term_x[tc.net_id] = tc.new_x;
+                pl.term_y[tc.net_id] = tc.new_y;
+                tindex.insert(tc.net_id, tc.new_x, tc.new_y);
             }
         }
     };
 
-    // Part A: Single-cell Cross-Die Migration into Whitespace
+    // Track per-row used widths on both dies for ripple-assisted cross-die migration & swaps
+    std::vector<Coord> row_used[2];
+    Coord row_len[2];
+    for (int d = 0; d < 2; ++d) {
+        const Die die_d = (d == 1) ? Die::Top : Die::Bottom;
+        row_used[d].assign(ridx[d].R, 0);
+        row_len[d] = ridx[d].end_x - ridx[d].start_x;
+        for (int32_t r = 0; r < ridx[d].R; ++r) {
+            Coord s = 0;
+            for (int32_t cid : ridx[d].rows[r]) s += design.cellW(cid, die_d);
+            row_used[d][r] = s;
+        }
+    }
+
+    std::vector<RowShift> mig_shifts, best_mig_shifts;
+    mig_shifts.reserve(12);
+    best_mig_shifts.reserve(12);
+
+    // Part A: Single-cell Cross-Die Migration (into Whitespace OR with 4-Neighbor Ripple)
     for (int32_t i : order) {
         const Die old_d = pl.inst_die[i];
         const Die new_d = otherDie(old_d);
@@ -1185,19 +1423,23 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
         const Area next_bot = (new_d == Die::Bottom) ? (bot_area + ab) : (bot_area - ab);
         if (next_top > max_top || next_bot > max_bot) continue;
 
+        auto& src_ridx = ridx[dieIdx(old_d)];
         auto& dst_ridx = ridx[dieIdx(new_d)];
+        const Coord wi_old = design.cellW(i, old_d);
         const Coord wi_new = design.cellW(i, new_d);
-        const Coord cx = pl.inst_x[i] + design.cellW(i, old_d) / 2;
+        const Coord cx = pl.inst_x[i] + wi_old / 2;
         const Coord cy = pl.inst_y[i] + design.cellH(i, old_d) / 2;
         const Coord target_x = std::clamp(cx - wi_new / 2, dst_ridx.start_x, dst_ridx.end_x - wi_new);
         const int32_t r0 = std::clamp(static_cast<int32_t>(std::llround(
                                           static_cast<double>(cy - dst_ridx.row_h / 2 - dst_ridx.start_y) / dst_ridx.row_h)),
                                       0, dst_ridx.R - 1);
 
-        // Quick pre-check: find best whitespace gap on dst die near (cx, cy)
+        // 1. Check direct whitespace gap on dst die near (cx, cy)
         int32_t cand_r = -1, cand_pos = -1;
         Coord cand_x = 0;
         Coord best_dist = kInf;
+        best_mig_shifts.clear();
+
         for (int32_t r = std::max(0, r0 - 2); r <= std::min(dst_ridx.R - 1, r0 + 2); ++r) {
             const auto& rc = dst_ridx.rows[r];
             const int32_t rsz = static_cast<int32_t>(rc.size());
@@ -1221,48 +1463,94 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
                 }
             }
         }
+
+        // 2. If no contiguous gap >= wi_new exists, try ripple-insertion on nearest row with slack
+        if (cand_r < 0) {
+            const int d_new = dieIdx(new_d);
+            for (int32_t r = std::max(0, r0 - 1); r <= std::min(dst_ridx.R - 1, r0 + 1); ++r) {
+                if (row_used[d_new][r] + wi_new > row_len[d_new]) continue;
+                const auto& rc = dst_ridx.rows[r];
+                auto it = std::lower_bound(rc.begin(), rc.end(), cx, [&](int32_t cid, Coord val) {
+                    return pl.inst_x[cid] + design.cellW(cid, new_d) / 2 < val;
+                });
+                const int32_t pos = static_cast<int32_t>(it - rc.begin());
+                Coord nx = 0;
+                if (tryRippleInsert(design, pl, dst_ridx, r, pos, wi_new, target_x, 4, nx, mig_shifts)) {
+                    const Coord ny = dst_ridx.start_y + r * dst_ridx.row_h;
+                    const Coord dist = std::abs(nx - target_x) + std::abs(ny - pl.inst_y[i]);
+                    if (dist < best_dist) {
+                        best_dist = dist;
+                        cand_r = r;
+                        cand_pos = pos;
+                        cand_x = nx;
+                        best_mig_shifts = mig_shifts;
+                    }
+                }
+            }
+        }
         if (cand_r < 0) continue;
 
+        ++stamp;
         aff_nets.clear();
-        HPWL old_h = 0;
-        for (int32_t k = design.inst_net_start[i]; k < design.inst_net_start[i + 1]; ++k) {
-            const int32_t n = design.inst_nets[k];
-            aff_nets.push_back(n);
-            old_h += computeNetHPWL(design, pl, n);
-        }
+        auto addNets = [&](int32_t cid) {
+            for (int32_t k = design.inst_net_start[cid]; k < design.inst_net_start[cid + 1]; ++k) {
+                const int32_t n = design.inst_nets[k];
+                if (net_stamp[n] != stamp) {
+                    net_stamp[n] = stamp;
+                    aff_nets.push_back(n);
+                }
+            }
+        };
+        addNets(i);
+        for (const auto& rs : best_mig_shifts) addNets(rs.cid);
 
+        HPWL old_h = 0;
+        for (int32_t n : aff_nets) old_h += computeNetHPWL(design, pl, n);
+
+        const int32_t old_r = src_ridx.inst_row[i];
         const Coord ox = pl.inst_x[i], oy = pl.inst_y[i];
         pl.inst_die[i] = new_d;
         pl.inst_x[i] = cand_x;
         pl.inst_y[i] = dst_ridx.start_y + cand_r * dst_ridx.row_h;
+        for (const auto& rs : best_mig_shifts) pl.inst_x[rs.cid] = rs.new_x;
 
         HPWL new_h = 0;
         if (evalCrossNets(new_h) && new_h < old_h) {
-            ridx[dieIdx(old_d)].removeCell(i);
+            row_used[dieIdx(old_d)][old_r] -= wi_old;
+            row_used[dieIdx(new_d)][cand_r] += wi_new;
+            src_ridx.removeCell(i);
             dst_ridx.insertCell(i, cand_r, cand_pos);
             applyTermChanges();
             top_area = next_top;
             bot_area = next_bot;
         } else {
+            for (const auto& rs : best_mig_shifts) pl.inst_x[rs.cid] = rs.old_x;
             pl.inst_die[i] = old_d;
             pl.inst_x[i] = ox;
             pl.inst_y[i] = oy;
         }
     }
 
-    // Part B: Cross-Die Pairwise Swap (Top cell u <-> Bottom cell v at matching (x, y))
+    // Part B: Cross-Die Pairwise Swap (Top cell u <-> Bottom cell v, with 4-Neighbor Ripple)
     auto& top_ridx = ridx[dieIdx(Die::Top)];
     auto& bot_ridx = ridx[dieIdx(Die::Bottom)];
+    std::vector<RowShift> shifts_top, shifts_bot, best_shifts_cd;
+    shifts_top.reserve(12);
+    shifts_bot.reserve(12);
+    best_shifts_cd.reserve(24);
 
     for (int32_t u : order) {
         if (pl.inst_die[u] != Die::Top) continue;
         const Area atu = design.cellArea(u, Die::Top);
         const Area abu = design.cellArea(u, Die::Bottom);
+        const Coord wu_top = design.cellW(u, Die::Top);
         const Coord wu_bot = design.cellW(u, Die::Bottom);
+        const int32_t ru = top_ridx.inst_row[u];
+        const int32_t pu = top_ridx.inst_pos[u];
         Coord u_lo = 0, u_hi = 0;
         top_ridx.slotBounds(design, pl, u, u_lo, u_hi);
 
-        const Coord cx = pl.inst_x[u] + design.cellW(u, Die::Top) / 2;
+        const Coord cx = pl.inst_x[u] + wu_top / 2;
         const Coord cy = pl.inst_y[u] + design.cellH(u, Die::Top) / 2;
         const int32_t br0 = std::clamp(static_cast<int32_t>(std::llround(
                                            static_cast<double>(cy - bot_ridx.row_h / 2 - bot_ridx.start_y) / bot_ridx.row_h)),
@@ -1272,6 +1560,7 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
         HPWL best_gain = 0;
         Coord best_xu = 0, best_xv = 0;
         std::vector<TermChange> best_tchanges;
+        best_shifts_cd.clear();
 
         for (int32_t r = std::max(0, br0 - 1); r <= std::min(bot_ridx.R - 1, br0 + 1); ++r) {
             const auto& rc = bot_ridx.rows[r];
@@ -1288,24 +1577,38 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
                 if (top_area - atu + atv > max_top || bot_area - abv + abu > max_bot) continue;
 
                 const Coord wv_top = design.cellW(v, Die::Top);
-                if (wv_top > u_hi - u_lo) continue;
+                const Coord wv_bot = design.cellW(v, Die::Bottom);
+                if (row_used[1][ru] - wu_top + wv_top > row_len[1]) continue;
+                if (row_used[0][r] - wv_bot + wu_bot > row_len[0]) continue;
+
                 Coord v_lo = 0, v_hi = 0;
                 bot_ridx.slotBounds(design, pl, v, v_lo, v_hi);
-                if (wu_bot > v_hi - v_lo) continue;
 
-                const Coord nx_v = std::clamp(pl.inst_x[u], u_lo, u_hi - wv_top);
-                const Coord nx_u = std::clamp(pl.inst_x[v], v_lo, v_hi - wu_bot);
+                Coord nx_v = 0, nx_u = 0;
+                shifts_top.clear();
+                shifts_bot.clear();
+                if (wv_top <= u_hi - u_lo && wu_bot <= v_hi - v_lo) {
+                    nx_v = std::clamp(pl.inst_x[u] + (wu_top - wv_top) / 2, u_lo, u_hi - wv_top);
+                    nx_u = std::clamp(pl.inst_x[v] + (wv_bot - wu_bot) / 2, v_lo, v_hi - wu_bot);
+                } else {
+                    if (!tryRippleReplace(design, pl, top_ridx, ru, pu, wv_top,
+                                          pl.inst_x[u] + (wu_top - wv_top) / 2, 4, nx_v, shifts_top)) continue;
+                    if (!tryRippleReplace(design, pl, bot_ridx, r, idx, wu_bot,
+                                          pl.inst_x[v] + (wv_bot - wu_bot) / 2, 4, nx_u, shifts_bot)) continue;
+                }
 
                 ++stamp;
                 aff_nets.clear();
-                for (int32_t k = design.inst_net_start[u]; k < design.inst_net_start[u + 1]; ++k) {
-                    int32_t n = design.inst_nets[k];
-                    if (net_stamp[n] != stamp) { net_stamp[n] = stamp; aff_nets.push_back(n); }
-                }
-                for (int32_t k = design.inst_net_start[v]; k < design.inst_net_start[v + 1]; ++k) {
-                    int32_t n = design.inst_nets[k];
-                    if (net_stamp[n] != stamp) { net_stamp[n] = stamp; aff_nets.push_back(n); }
-                }
+                auto addNets = [&](int32_t cid) {
+                    for (int32_t k = design.inst_net_start[cid]; k < design.inst_net_start[cid + 1]; ++k) {
+                        int32_t n = design.inst_nets[k];
+                        if (net_stamp[n] != stamp) { net_stamp[n] = stamp; aff_nets.push_back(n); }
+                    }
+                };
+                addNets(u);
+                addNets(v);
+                for (const auto& rs : shifts_top) addNets(rs.cid);
+                for (const auto& rs : shifts_bot) addNets(rs.cid);
 
                 HPWL old_h = 0;
                 for (int32_t n : aff_nets) old_h += computeNetHPWL(design, pl, n);
@@ -1314,6 +1617,8 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
                 const Coord ov_x = pl.inst_x[v], ov_y = pl.inst_y[v];
                 pl.inst_die[u] = Die::Bottom; pl.inst_x[u] = nx_u; pl.inst_y[u] = ov_y;
                 pl.inst_die[v] = Die::Top;    pl.inst_x[v] = nx_v; pl.inst_y[v] = ou_y;
+                for (const auto& rs : shifts_top) pl.inst_x[rs.cid] = rs.new_x;
+                for (const auto& rs : shifts_bot) pl.inst_x[rs.cid] = rs.new_x;
 
                 HPWL new_h = 0;
                 if (evalCrossNets(new_h) && (old_h - new_h) > best_gain) {
@@ -1322,8 +1627,13 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
                     best_xu = nx_u;
                     best_xv = nx_v;
                     best_tchanges = tchanges;
+                    best_shifts_cd.clear();
+                    best_shifts_cd.insert(best_shifts_cd.end(), shifts_top.begin(), shifts_top.end());
+                    best_shifts_cd.insert(best_shifts_cd.end(), shifts_bot.begin(), shifts_bot.end());
                 }
 
+                for (const auto& rs : shifts_top) pl.inst_x[rs.cid] = rs.old_x;
+                for (const auto& rs : shifts_bot) pl.inst_x[rs.cid] = rs.old_x;
                 pl.inst_die[u] = Die::Top;    pl.inst_x[u] = ou_x; pl.inst_y[u] = ou_y;
                 pl.inst_die[v] = Die::Bottom; pl.inst_x[v] = ov_x; pl.inst_y[v] = ov_y;
             }
@@ -1331,12 +1641,17 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
 
         if (best_v >= 0) {
             const int32_t v = best_v;
-            const int32_t ru = top_ridx.inst_row[u], pu = top_ridx.inst_pos[u];
+            const Coord wv_top = design.cellW(v, Die::Top);
+            const Coord wv_bot = design.cellW(v, Die::Bottom);
             const int32_t rv = bot_ridx.inst_row[v], pv = bot_ridx.inst_pos[v];
             const Coord ou_y = pl.inst_y[u], ov_y = pl.inst_y[v];
 
+            for (const auto& rs : best_shifts_cd) pl.inst_x[rs.cid] = rs.new_x;
             pl.inst_die[u] = Die::Bottom; pl.inst_x[u] = best_xu; pl.inst_y[u] = ov_y;
             pl.inst_die[v] = Die::Top;    pl.inst_x[v] = best_xv; pl.inst_y[v] = ou_y;
+
+            row_used[1][ru] += (wv_top - wu_top);
+            row_used[0][rv] += (wu_bot - wv_bot);
 
             top_ridx.rows[ru][pu] = v;
             top_ridx.inst_row[v] = ru; top_ridx.inst_pos[v] = pu;
