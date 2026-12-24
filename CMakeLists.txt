@@ -11,29 +11,43 @@ endif()
 
 find_package(OpenMP REQUIRED)
 
-option(ENABLE_NATIVE_ARCH "Enable -march=native optimization" ON)
+option(ENABLE_NATIVE_ARCH "Enable -march=native optimization" OFF)
+option(ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 add_library(placer3d_core STATIC
     src/parser.cpp
     src/evaluator.cpp
     src/fft2d.cpp
-    src/global_placer.cpp
+    src/fft3d.cpp
+    src/strategy.cpp
+    src/global/stage1_true3d.cpp
+    src/global/stage1_shrunk2d.cpp
+    src/global/stage2_bidie.cpp
     src/partitioner.cpp
     src/legalizer.cpp
     src/terminal_placer.cpp
-    src/detailed_placer.cpp
+    src/detailed/row_optimizer.cpp
+    src/detailed/cell_moves.cpp
+    src/detailed/matching.cpp
+    src/detailed/cross_die.cpp
     src/small_solver.cpp
 )
 
-target_include_directories(placer3d_core PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
+target_include_directories(placer3d_core
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 target_compile_options(placer3d_core PUBLIC
     -Wall -Wextra -Wpedantic
     $<$<CONFIG:Release>:-O3>
     $<$<AND:$<CONFIG:Release>,$<BOOL:${ENABLE_NATIVE_ARCH}>>:-march=native>
+    $<$<BOOL:${ENABLE_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer>
 )
+
+if(ENABLE_SANITIZERS)
+    target_link_options(placer3d_core PUBLIC -fsanitize=address,undefined)
+endif()
 
 target_link_libraries(placer3d_core PUBLIC
     OpenMP::OpenMP_CXX
@@ -45,4 +59,8 @@ target_link_libraries(placer3d PRIVATE placer3d_core)
 enable_testing()
 add_executable(unit_tests tests/unit_tests.cpp)
 target_link_libraries(unit_tests PRIVATE placer3d_core)
+target_compile_definitions(unit_tests PRIVATE
+    PLACER3D_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    PLACER3D_BINARY_PATH="$<TARGET_FILE:placer3d>"
+)
 add_test(NAME placer3d_unit_tests COMMAND unit_tests)

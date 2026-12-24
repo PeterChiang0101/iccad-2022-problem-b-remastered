@@ -1,5 +1,5 @@
 # Build and generated artifacts
-build/
+build*/
 results/
 *.o
 *.a
