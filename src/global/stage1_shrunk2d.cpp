@@ -111,10 +111,15 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
         pin_off_y[p] = shrink * (f_est * dyt + (1.0 - f_est) * dyb);
     }
 
+    const bool dp_opt = params.dreamplace_opt;
     const InstToPinMap inst_to_pin = buildInstToPinMap(design);
-    std::vector<double> wl_precond(N, 1.0);
-    for (int32_t i = 0; i < N; ++i) {
-        wl_precond[i] = std::max(1.0, static_cast<double>(inst_to_pin.start[i + 1] - inst_to_pin.start[i]));
+    std::vector<double> wl_precond = dp_opt
+        ? buildHyperedgeWLPrecond(design)
+        : std::vector<double>(N, 1.0);
+    if (!dp_opt) {
+        for (int32_t i = 0; i < N; ++i) {
+            wl_precond[i] = std::max(1.0, static_cast<double>(inst_to_pin.start[i + 1] - inst_to_pin.start[i]));
+        }
     }
 
     std::mt19937 rng(params.seed + 555);
@@ -154,7 +159,7 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     double cur_hpwl = 0.0, cur_ovf = 1.0, lam = 0.0;
     const double gamma_min_s1 = 0.36 * params.gamma_scale * bw;
     const double gamma_max_s1 = std::max(3.8 * params.gamma_scale * bw, 0.020 * params.gamma_scale);
-    double gamma = gamma_max_s1;
+    double gamma = dp_opt ? computeGammaDreamPlace(1.0, bw, params.gamma_scale) : gamma_max_s1;
 
     auto evalGrad = [&](const std::vector<double>& cx,
                         const std::vector<double>& cy,
@@ -275,9 +280,11 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
             lam = params.init_den_ratio * wn / std::max(1e-18, dn);
         }
 
-        const double den_pre_scale = params.late_sharpen_gamma
-            ? std::max(0.0078, 1.0 * bw)
-            : std::max(0.008, 1.5 * gamma);
+        const double den_pre_scale = dp_opt
+            ? (params.den_pre_alpha * std::max(gamma, bw))
+            : (params.late_sharpen_gamma
+                ? std::max(0.0078, 1.0 * bw)
+                : std::max(0.008, 1.5 * gamma));
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double pre = 1.0 / std::max(1.0, wl_precond[i] + lam * ca[i] * den_pre_scale);
@@ -300,9 +307,10 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     evalGrad(vx, vy, true, gx, gy);
 
     double ak = 1.0;
-    double step_size = 0.005;
+    double step_size = dp_opt ? 0.002 : 0.005;
     double prev_hpwl = cur_hpwl;
-    const double ref_dhpwl = std::max(1.0, 0.025 * design.dieW() * std::sqrt(static_cast<double>(M)));
+    const double ref_dhpwl = std::max(1.0, (dp_opt ? params.ref_dhpwl_scale : 0.025) *
+                                           design.dieW() * std::sqrt(static_cast<double>(M)));
 
     for (int32_t i = 0; i < total_objs; ++i) {
         x[i] = vx[i] - step_size * gx[i];
@@ -313,10 +321,18 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     x_prev = vx;  y_prev = vy;
     vx = x; vy = y;
 
+    std::vector<double> x_next(total_objs), y_next(total_objs);
+    std::vector<double> gx_tmp(dp_opt ? total_objs : 0), gy_tmp(dp_opt ? total_objs : 0);
+    const double max_disp = (params.max_disp_cap > 0.0)
+        ? params.max_disp_cap
+        : (dp_opt ? std::max(0.012, 6.0 * bw) : 0.022);
+
     int iters_done = 0;
     for (int iter = 1; iter <= params.max_iters_stage1; ++iter) {
         iters_done = iter;
-        if (params.late_sharpen_gamma) {
+        if (dp_opt) {
+            gamma = computeGammaDreamPlace(cur_ovf, bw, params.gamma_scale);
+        } else if (params.late_sharpen_gamma) {
             const double coef = std::clamp(20.0 * (cur_ovf - 0.10), -1.0, 1.0);
             gamma = (1.2 * params.gamma_scale * bw) * std::pow(10.0, 0.5 * coef);
         } else {
@@ -324,7 +340,9 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
             gamma = gamma_min_s1 * std::pow(gamma_max_s1 / gamma_min_s1, t_ovf);
         }
 
-        evalGrad(vx, vy, false, gx, gy);
+        if (!dp_opt || iter == 1) {
+            evalGrad(vx, vy, false, gx, gy);
+        }
 
         double dv2 = 0.0, dg2 = 0.0;
 #pragma omp parallel for reduction(+ : dv2, dg2) schedule(static) if (N > 2000)
@@ -338,28 +356,59 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
         }
         if (dv2 > 1e-24 && dg2 > 1e-24) {
             const double lip_step = std::sqrt(dv2 / dg2);
-            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, 0.04);
+            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, dp_opt ? 0.03 : 0.04);
         }
 
         const double ak_next = 0.5 * (1.0 + std::sqrt(1.0 + 4.0 * ak * ak));
         const double beta = (ak - 1.0) / ak_next;
 
-        std::vector<double> x_next(total_objs), y_next(total_objs);
-        const double max_disp = 0.022;
+        auto takeStep = [&](double alpha_s) {
 #pragma omp parallel for schedule(static) if (total_objs > 2000)
-        for (int32_t i = 0; i < total_objs; ++i) {
-            double dx = -step_size * gx[i];
-            double dy = -step_size * gy[i];
-            const double norm = std::hypot(dx, dy);
-            if (norm > max_disp) {
-                const double sc = max_disp / norm;
-                dx *= sc;
-                dy *= sc;
+            for (int32_t i = 0; i < total_objs; ++i) {
+                double dx = -alpha_s * gx[i];
+                double dy = -alpha_s * gy[i];
+                const double norm = std::hypot(dx, dy);
+                if (norm > max_disp) {
+                    const double sc = max_disp / norm;
+                    dx *= sc;
+                    dy *= sc;
+                }
+                x_next[i] = vx[i] + dx;
+                y_next[i] = vy[i] + dy;
             }
-            x_next[i] = vx[i] + dx;
-            y_next[i] = vy[i] + dy;
+            clampAll(x_next, y_next);
+        };
+
+        if (dp_opt) {
+            double alpha_k = step_size;
+            for (int bt = 0; bt < 2; ++bt) {
+                takeStep(alpha_k);
+                evalGrad(x_next, y_next, false, gx_tmp, gy_tmp);
+                double ldv2 = 0.0, ldg2 = 0.0;
+#pragma omp parallel for reduction(+ : ldv2, ldg2) schedule(static) if (N > 2000)
+                for (int32_t i = 0; i < N; ++i) {
+                    const double dx = x_next[i] - vx[i];
+                    const double dy = y_next[i] - vy[i];
+                    const double dgx = gx_tmp[i] - gx[i];
+                    const double dgy = gy_tmp[i] - gy[i];
+                    ldv2 += dx * dx + dy * dy;
+                    ldg2 += dgx * dgx + dgy * dgy;
+                }
+                if (ldv2 > 1e-24 && ldg2 > 1e-24) {
+                    const double est_lip = std::sqrt(ldv2 / ldg2);
+                    if (est_lip >= 0.80 * alpha_k || alpha_k <= 2e-4) {
+                        step_size = std::clamp(std::min(est_lip, 1.35 * alpha_k), 1e-4, 0.03);
+                        break;
+                    }
+                    alpha_k = std::max(1e-4, 0.90 * est_lip);
+                    step_size = alpha_k;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            takeStep(step_size);
         }
-        clampAll(x_next, y_next);
         ak = ak_next;
 
         x_prev = vx; y_prev = vy;
@@ -375,8 +424,13 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
         x.swap(x_next);
         y.swap(y_next);
 
-        const double dhpwl = cur_hpwl - prev_hpwl;
-        double mu = std::clamp(std::pow(1.05, 1.0 - dhpwl / ref_dhpwl), 1.005, 1.06);
+        if (dp_opt) {
+            evalGrad(vx, vy, false, gx, gy);
+        }
+
+        const double mu = dp_opt
+            ? updateDensityMultiplierDreamPlace(cur_hpwl, prev_hpwl, ref_dhpwl, cur_ovf)
+            : std::clamp(std::pow(1.05, 1.0 - (cur_hpwl - prev_hpwl) / ref_dhpwl), 1.005, 1.06);
         lam *= mu;
         prev_hpwl = cur_hpwl;
 

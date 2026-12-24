@@ -40,6 +40,7 @@ struct GlobalPlacerParams {
     int polish_iters        = 45;    // Stationary ultra-sharp local polish iterations at end of Stage 2
     double core_density     = 0.0;   // <=0 uses full die with perimeter-ring fillers; >0 uses square CoreBox
     double target_density   = 1.00;
+    double stage2_target_density = -1.0; // <= 0 uses target_density
     double stop_overflow    = 0.050;
     double gamma_scale      = 1.0;   // Multiplier on base_gamma
     double z_wl_weight      = 0.10;  // Relative weight of z-wirelength (cutsize regularization) in Stage 1
@@ -59,6 +60,12 @@ struct GlobalPlacerParams {
     double z_max_ratio      = 0.5;   // Z = z_max_ratio * sqrt(W * H), cell depth d = Z / 2
     double fda_weight       = 1.0;   // Multiplier on FDA depth gradient
     bool adaptive_schedule  = true;  // Adaptive WA gamma and density penalty controller
+    bool dreamplace_opt     = false; // Hyperedge precond + backtracking Nesterov + gentle lambda/gamma
+    bool true3d_free_z      = true;  // Remove hard projectZFeasible; use utilization fillers & center z init
+    double den_pre_alpha    = 1.0;   // Density preconditioner multiplier (dreamplace_opt)
+    double ref_dhpwl_scale  = 0.025; // Reference dHPWL scale for lambda update
+    double gamma_z_ratio    = 0.25;  // Initial/base gamma_z scale relative to Z (true3d_free_z)
+    double max_disp_cap     = 0.0;   // <=0 uses mode default
     int bin_dim_override    = 0;     // 0 = auto based on numInsts
     uint32_t seed           = 42;
     bool verbose            = true;

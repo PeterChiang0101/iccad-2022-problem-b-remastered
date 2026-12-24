@@ -269,6 +269,49 @@ inline void addBoxToDensity3D(double cx, double cy, double cz,
     }
 }
 
+inline void addBoxToDensity3DAtomic(double cx, double cy, double cz,
+                                    double hw, double hh, double cell_d, double weight,
+                                    int nx, int ny, int nz,
+                                    double inv_bw, double inv_bh, double inv_bd,
+                                    double bw, double bh, double bd, double* rho) {
+    if (weight <= 0.0) return;
+    const double lx = cx - hw, rx = cx + hw;
+    const double ly = cy - hh, ry = cy + hh;
+    const double lz = cz,      rz = cz + cell_d;
+
+    int j0 = std::clamp(static_cast<int>(std::floor(lx * inv_bw)), 0, nx - 1);
+    int j1 = std::clamp(static_cast<int>(std::floor(rx * inv_bw)), 0, nx - 1);
+    int k0 = std::clamp(static_cast<int>(std::floor(ly * inv_bh)), 0, ny - 1);
+    int k1 = std::clamp(static_cast<int>(std::floor(ry * inv_bh)), 0, ny - 1);
+    int l0 = std::clamp(static_cast<int>(std::floor(lz * inv_bd)), 0, nz - 1);
+    int l1 = std::clamp(static_cast<int>(std::floor(rz * inv_bd)), 0, nz - 1);
+
+    const size_t plane = static_cast<size_t>(nx) * ny;
+    for (int l = l0; l <= l1; ++l) {
+        const double bz0 = l * bd;
+        const double ovz = std::min(rz, bz0 + bd) - std::max(lz, bz0);
+        if (ovz <= 0.0) continue;
+        const double wz = weight * ovz;
+        const size_t l_off = static_cast<size_t>(l) * plane;
+        for (int k = k0; k <= k1; ++k) {
+            const double by0 = k * bh;
+            const double ovy = std::min(ry, by0 + bh) - std::max(ly, by0);
+            if (ovy <= 0.0) continue;
+            const double wzy = wz * ovy;
+            double* row = rho + l_off + static_cast<size_t>(k) * nx;
+            for (int j = j0; j <= j1; ++j) {
+                const double bx0 = j * bw;
+                const double ovx = std::min(rx, bx0 + bw) - std::max(lx, bx0);
+                if (ovx > 0.0) {
+                    const double val = wzy * ovx;
+#pragma omp atomic
+                    row[j] += val;
+                }
+            }
+        }
+    }
+}
+
 inline void integrateField3D(double cx, double cy, double cz,
                              double hw, double hh, double cell_d, double inv_cell_d_scale,
                              int nx, int ny, int nz,
@@ -355,10 +398,12 @@ GlobalPlacementState runStage1True3D(const Design& design,
     const double die_area = W * H;
 
     const bool use_3d = params.use_3d_fft;
+    const bool free_z = (params.true3d_free_z && use_3d);
+    const bool dp_opt = params.dreamplace_opt;
     const int nz = use_3d ? roundPow2Clamped(params.nz_bins, 2, 32) : 1;
     int nx = chooseBinDim(N, params.bin_dim_override);
-    if (use_3d && params.bin_dim_override == 0 && nz >= 8 && nx > 256) {
-        nx = 256;  // Keep 256x256x8 = 524K bins fast and cache-friendly on CPU
+    if (use_3d && params.bin_dim_override == 0 && !free_z && nz >= 8 && nx > 256) {
+        nx = 256;
     }
     const int ny = nx;
 
@@ -415,8 +460,10 @@ GlobalPlacementState runStage1True3D(const Design& design,
     avg_w_bot /= std::max(1, N);
     avg_h_bot /= std::max(1, N);
 
-    const double max_area_top = (design.max_util[dieIdx(Die::Top)] / 100.0) * die_area;
-    const double max_area_bot = (design.max_util[dieIdx(Die::Bottom)] / 100.0) * die_area;
+    const double u_top = design.max_util[dieIdx(Die::Top)] / 100.0;
+    const double u_bot = design.max_util[dieIdx(Die::Bottom)] / 100.0;
+    const double max_area_top = u_top * die_area;
+    const double max_area_bot = u_bot * die_area;
     const double f_max = std::min(1.0, max_area_top / std::max(1e-18, sum_all_top));
     const double f_min = std::max(0.0, 1.0 - max_area_bot / std::max(1e-18, sum_all_bot));
     double f_init = 0.5 * (f_min + f_max);
@@ -432,10 +479,14 @@ GlobalPlacementState runStage1True3D(const Design& design,
 
     const double target_den = params.target_density;
     const int max_fillers = std::max(256, std::min(N, 60000));
-    const FillerSpec fspec_top = makeFillers(std::max(0.0, target_den * die_area - est_top_area),
-                                             avg_w_top, avg_h_top, max_fillers);
-    const FillerSpec fspec_bot = makeFillers(std::max(0.0, target_den * die_area - est_bot_area),
-                                             avg_w_bot, avg_h_bot, max_fillers);
+    const double filler_area_top = free_z
+        ? std::max(0.0, (target_den - u_top * 0.995) * die_area)
+        : std::max(0.0, target_den * die_area - est_top_area);
+    const double filler_area_bot = free_z
+        ? std::max(0.0, (target_den - u_bot * 0.995) * die_area)
+        : std::max(0.0, target_den * die_area - est_bot_area);
+    const FillerSpec fspec_top = makeFillers(filler_area_top, avg_w_top, avg_h_top, max_fillers);
+    const FillerSpec fspec_bot = makeFillers(filler_area_bot, avg_w_bot, avg_h_bot, max_fillers);
 
     const int32_t NT = fspec_top.count;
     const int32_t NB = fspec_bot.count;
@@ -469,14 +520,19 @@ GlobalPlacementState runStage1True3D(const Design& design,
     const UniqueNetCSR ucsr = (params.use_fda || params.use_bihpwl) ? buildUniqueNetCSR(design, S) : UniqueNetCSR{};
     std::vector<double> uinst_gz(ucsr.uinsts.size(), 0.0);
 
-    std::vector<double> wl_precond(N, 1.0);
-    for (int32_t i = 0; i < N; ++i) {
-        wl_precond[i] = std::max(1.0, static_cast<double>(inst_to_pin.start[i + 1] - inst_to_pin.start[i]));
+    std::vector<double> wl_precond = dp_opt
+        ? buildHyperedgeWLPrecond(design)
+        : std::vector<double>(N, 1.0);
+    if (!dp_opt) {
+        for (int32_t i = 0; i < N; ++i) {
+            wl_precond[i] = std::max(1.0, static_cast<double>(inst_to_pin.start[i + 1] - inst_to_pin.start[i]));
+        }
     }
 
     // Initialize coordinates: z stores physical corner in [0, Z/2] when use_3d, else normalized [0, 1]
     std::mt19937 rng(params.seed);
     std::uniform_real_distribution<double> u_small(-0.01, 0.01);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
     std::vector<double> x(total_objs), y(total_objs), z(N);
     std::vector<uint8_t> delta(N, 0);
 
@@ -499,6 +555,12 @@ GlobalPlacementState runStage1True3D(const Design& design,
                 z[idx] = std::clamp(0.15 + u_small(rng), 0.05, 0.30) * z_scale;
             }
         }
+    } else if (free_z) {
+        // Symmetric initialization around z = Z/4 (matching Liao et al. Fig. 4a)
+        std::normal_distribution<double> z_norm_dist(0.5, 0.01);
+        for (int32_t i = 0; i < N; ++i) {
+            z[i] = std::clamp(z_norm_dist(rng), 0.45, 0.55) * z_scale;
+        }
     } else {
         for (int32_t i = 0; i < N; ++i) {
             z[i] = std::clamp(f_init + u_small(rng), 0.02, 0.98) * z_scale;
@@ -508,39 +570,62 @@ GlobalPlacementState runStage1True3D(const Design& design,
         x[i] = std::clamp(0.5 * W + u_small(rng) * W, 0.5 * w_bot[i], W - 0.5 * w_bot[i]);
         y[i] = std::clamp(0.5 * H + u_small(rng) * H, 0.5 * h_bot[i], H - 0.5 * h_bot[i]);
     }
-    for (int32_t k = 0; k < NT; ++k) {
-        samplePerimeterRing(rng, W, H, 2.0 * f_hwt, 2.0 * f_hht,
-                            est_top_area / std::max(1e-12, die_area), x[N + k], y[N + k]);
-    }
-    for (int32_t k = 0; k < NB; ++k) {
-        samplePerimeterRing(rng, W, H, 2.0 * f_hwb, 2.0 * f_hhb,
-                            est_bot_area / std::max(1e-12, die_area), x[N + NT + k], y[N + NT + k]);
+    if (free_z) {
+        const double tx_lo = std::min(0.5 * W, 0.5 * fspec_top.w), tx_hi = std::max(tx_lo, W - 0.5 * fspec_top.w);
+        const double ty_lo = std::min(0.5 * H, 0.5 * fspec_top.h), ty_hi = std::max(ty_lo, H - 0.5 * fspec_top.h);
+        for (int32_t k = 0; k < NT; ++k) {
+            x[N + k] = tx_lo + u01(rng) * (tx_hi - tx_lo);
+            y[N + k] = ty_lo + u01(rng) * (ty_hi - ty_lo);
+        }
+        const double bx_lo = std::min(0.5 * W, 0.5 * fspec_bot.w), bx_hi = std::max(bx_lo, W - 0.5 * fspec_bot.w);
+        const double by_lo = std::min(0.5 * H, 0.5 * fspec_bot.h), by_hi = std::max(by_lo, H - 0.5 * fspec_bot.h);
+        for (int32_t k = 0; k < NB; ++k) {
+            x[N + NT + k] = bx_lo + u01(rng) * (bx_hi - bx_lo);
+            y[N + NT + k] = by_lo + u01(rng) * (by_hi - by_lo);
+        }
+    } else {
+        for (int32_t k = 0; k < NT; ++k) {
+            samplePerimeterRing(rng, W, H, 2.0 * f_hwt, 2.0 * f_hht,
+                                est_top_area / std::max(1e-12, die_area), x[N + k], y[N + k]);
+        }
+        for (int32_t k = 0; k < NB; ++k) {
+            samplePerimeterRing(rng, W, H, 2.0 * f_hwb, 2.0 * f_hhb,
+                                est_bot_area / std::max(1e-12, die_area), x[N + NT + k], y[N + NT + k]);
+        }
     }
 
+    std::vector<double> z_norm_buf(free_z ? 0 : N);
     auto clampCoords = [&](std::vector<double>& cx, std::vector<double>& cy, std::vector<double>& cz) {
-        std::vector<double> z_norm(N);
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
-            const double zn = std::clamp(use_3d ? (cz[i] * inv_z_half) : cz[i], 0.0, 1.0);
-            z_norm[i] = zn;
-            const double hw = 0.5 * (zn * w_top[i] + (1.0 - zn) * w_bot[i]);
-            const double hh = 0.5 * (zn * h_top[i] + (1.0 - zn) * h_bot[i]);
+            const double cz_c = std::clamp(cz[i], 0.0, z_scale);
+            cz[i] = cz_c;
+            const double zn = use_3d ? (cz_c * inv_z_half) : cz_c;
+            if (!free_z) z_norm_buf[i] = zn;
+            const bool is_top = (zn >= 0.5);
+            const double hw = free_z ? (0.5 * (is_top ? w_top[i] : w_bot[i]))
+                                     : (0.5 * (zn * w_top[i] + (1.0 - zn) * w_bot[i]));
+            const double hh = free_z ? (0.5 * (is_top ? h_top[i] : h_bot[i]))
+                                     : (0.5 * (zn * h_top[i] + (1.0 - zn) * h_bot[i]));
             cx[i] = std::clamp(cx[i], hw, W - hw);
             cy[i] = std::clamp(cy[i], hh, H - hh);
         }
-#pragma omp parallel for schedule(static) if (NT + NB > 2000)
+#pragma omp parallel for schedule(static) if (NT > 2000)
         for (int32_t k = 0; k < NT; ++k) {
             cx[N + k] = std::clamp(cx[N + k], 0.5 * fspec_top.w, W - 0.5 * fspec_top.w);
             cy[N + k] = std::clamp(cy[N + k], 0.5 * fspec_top.h, H - 0.5 * fspec_top.h);
         }
-#pragma omp parallel for schedule(static) if (NT + NB > 2000)
+#pragma omp parallel for schedule(static) if (NB > 2000)
         for (int32_t k = 0; k < NB; ++k) {
             cx[N + NT + k] = std::clamp(cx[N + NT + k], 0.5 * fspec_bot.w, W - 0.5 * fspec_bot.w);
             cy[N + NT + k] = std::clamp(cy[N + NT + k], 0.5 * fspec_bot.h, H - 0.5 * fspec_bot.h);
         }
-        projectZFeasible(z_norm, a_top, a_bot, max_area_top, max_area_bot);
-        for (int32_t i = 0; i < N; ++i) {
-            cz[i] = z_norm[i] * z_scale;
+        if (!free_z) {
+            projectZFeasible(z_norm_buf, a_top, a_bot, max_area_top, max_area_bot);
+#pragma omp parallel for schedule(static) if (N > 2000)
+            for (int32_t i = 0; i < N; ++i) {
+                cz[i] = z_norm_buf[i] * z_scale;
+            }
         }
     };
     clampCoords(x, y, z);
@@ -565,13 +650,17 @@ GlobalPlacementState runStage1True3D(const Design& design,
     std::vector<double> rho_top, rho_bot, ex_top, ey_top, phi_top, ex_bot, ey_bot, phi_bot;
     std::vector<std::vector<double>> rho_top_tls, rho_bot_tls;
 
+    const bool use_atomic_3d = use_3d &&
+        (static_cast<uint64_t>(n_threads) * static_cast<uint64_t>(n_bins_3d) * sizeof(double) > (256ULL << 20));
     if (use_3d) {
         field3d.init(nx, ny, nz, W, H, Z);
         rho3d.assign(n_bins_3d, 0.0);
         ex3d.assign(n_bins_3d, 0.0);
         ey3d.assign(n_bins_3d, 0.0);
         ez3d.assign(n_bins_3d, 0.0);
-        rho3d_tls.assign(n_threads, std::vector<double>(n_bins_3d, 0.0));
+        if (!use_atomic_3d) {
+            rho3d_tls.assign(n_threads, std::vector<double>(n_bins_3d, 0.0));
+        }
     } else {
         field_top.init(nx, ny, W, H);
         field_bot.init(nx, ny, W, H);
@@ -582,12 +671,12 @@ GlobalPlacementState runStage1True3D(const Design& design,
         rho_bot_tls.assign(n_threads, std::vector<double>(n_bins_2d, 0.0));
     }
 
-    double cur_hpwl = 0.0, cur_ovf_top = 1.0, cur_ovf_bot = 1.0;
+    double cur_hpwl = 0.0, cur_ovf_top = 1.0, cur_ovf_bot = 1.0, cur_ovf_3d = 1.0;
     double lambda_den = 0.0;
     const double gamma_min_xy = 0.40 * params.gamma_scale * bw;
     const double gamma_max_xy = std::max(4.2 * params.gamma_scale * bw, 0.020 * params.gamma_scale);
-    double gamma_xy = gamma_max_xy;
-    const double gamma_z_norm = 0.12;
+    double gamma_xy = dp_opt ? computeGammaDreamPlace(1.0, bw, params.gamma_scale) : gamma_max_xy;
+    double gamma_z_norm = free_z ? params.gamma_z_ratio : 0.12;
     const double z_wl_w = params.z_wl_weight;
     const double fda_w = params.fda_weight;
 
@@ -703,7 +792,7 @@ GlobalPlacementState runStage1True3D(const Design& design,
             }
 
             computeWA1D(zs, gzs, deg, inv_gz);
-            const double zw = z_wl_w * std::min(2.5, 0.6 + 0.25 * (deg - 1));
+            const double zw = free_z ? z_wl_w : (z_wl_w * std::min(2.5, 0.6 + 0.25 * (deg - 1)));
             for (int k = 0; k < deg; ++k) pin_gz[p0 + k] = zw * gzs[k];
 
             if (params.use_fda) {
@@ -738,19 +827,33 @@ GlobalPlacementState runStage1True3D(const Design& design,
 
         // 2. Density + Poisson solve + force integration
         if (use_3d) {
-#pragma omp parallel
-            {
-                const int tid = omp_get_thread_num();
-                auto& r = rho3d_tls[tid];
-                std::fill(r.begin(), r.end(), 0.0);
-#pragma omp for schedule(static)
+            if (use_atomic_3d) {
+#pragma omp parallel for schedule(static)
+                for (size_t b = 0; b < n_bins_3d; ++b) rho3d[b] = 0.0;
+#pragma omp parallel for schedule(static)
                 for (int32_t i = 0; i < N; ++i) {
                     const bool is_top = (delta[i] != 0);
                     const double hw = is_top ? hw_top[i] : hw_bot[i];
                     const double hh = is_top ? hh_top[i] : hh_bot[i];
                     const double sc = is_top ? scale_top[i] : scale_bot[i];
-                    addBoxToDensity3D(cx[i], cy[i], cz[i], hw, hh, z_half, sc * inv_bin_vol,
-                                      nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, r.data());
+                    addBoxToDensity3DAtomic(cx[i], cy[i], cz[i], hw, hh, z_half, sc * inv_bin_vol,
+                                            nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, rho3d.data());
+                }
+            } else {
+#pragma omp parallel
+                {
+                    const int tid = omp_get_thread_num();
+                    auto& r = rho3d_tls[tid];
+                    std::fill(r.begin(), r.end(), 0.0);
+#pragma omp for schedule(static)
+                    for (int32_t i = 0; i < N; ++i) {
+                        const bool is_top = (delta[i] != 0);
+                        const double hw = is_top ? hw_top[i] : hw_bot[i];
+                        const double hh = is_top ? hh_top[i] : hh_bot[i];
+                        const double sc = is_top ? scale_top[i] : scale_bot[i];
+                        addBoxToDensity3D(cx[i], cy[i], cz[i], hw, hh, z_half, sc * inv_bin_vol,
+                                          nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, r.data());
+                    }
                 }
             }
 
@@ -759,9 +862,12 @@ GlobalPlacementState runStage1True3D(const Design& design,
             const int nz_half = nz / 2;
 #pragma omp parallel for reduction(+ : ovf_top_vol, ovf_bot_vol) schedule(static)
             for (size_t b = 0; b < n_bins_3d; ++b) {
-                double s = 0.0;
-                for (int t = 0; t < n_threads; ++t) s += rho3d_tls[t][b];
-                rho3d[b] = s;
+                double s = rho3d[b];
+                if (!use_atomic_3d) {
+                    s = 0.0;
+                    for (int t = 0; t < n_threads; ++t) s += rho3d_tls[t][b];
+                    rho3d[b] = s;
+                }
                 if (s > target_den) {
                     const int l = static_cast<int>(b / n_bins_2d);
                     if (l >= nz_half) ovf_top_vol += (s - target_den) * bin_vol;
@@ -769,36 +875,55 @@ GlobalPlacementState runStage1True3D(const Design& design,
                 }
             }
             double real_top_vol = 0.0, real_bot_vol = 0.0;
+#pragma omp parallel for reduction(+ : real_top_vol, real_bot_vol) schedule(static) if (N > 2000)
             for (int32_t i = 0; i < N; ++i) {
                 const double zn = std::clamp(cz[i] * inv_z_half, 0.0, 1.0);
-                real_top_vol += zn * a_top[i] * z_half;
-                real_bot_vol += (1.0 - zn) * a_bot[i] * z_half;
+                const double ac = (delta[i] != 0) ? a_top[i] : a_bot[i];
+                real_top_vol += zn * ac * z_half;
+                real_bot_vol += (1.0 - zn) * ac * z_half;
             }
             cur_ovf_top = ovf_top_vol / std::max(1e-12, real_top_vol);
             cur_ovf_bot = ovf_bot_vol / std::max(1e-12, real_bot_vol);
+            cur_ovf_3d  = (ovf_top_vol + ovf_bot_vol) / std::max(1e-12, real_top_vol + real_bot_vol);
 
             if (NT > 0 || NB > 0) {
+                if (use_atomic_3d) {
 #pragma omp parallel
-                {
-                    const int tid = omp_get_thread_num();
-                    auto& r = rho3d_tls[tid];
-                    std::fill(r.begin(), r.end(), 0.0);
+                    {
 #pragma omp for schedule(static)
-                    for (int32_t k = 0; k < NT; ++k) {
-                        addBoxToDensity3D(cx[N + k], cy[N + k], z_half, f_hwt, f_hht, z_half, f_sct * inv_bin_vol,
-                                          nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, r.data());
-                    }
+                        for (int32_t k = 0; k < NT; ++k) {
+                            addBoxToDensity3DAtomic(cx[N + k], cy[N + k], z_half, f_hwt, f_hht, z_half, f_sct * inv_bin_vol,
+                                                    nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, rho3d.data());
+                        }
 #pragma omp for schedule(static)
-                    for (int32_t k = 0; k < NB; ++k) {
-                        addBoxToDensity3D(cx[N + NT + k], cy[N + NT + k], 0.0, f_hwb, f_hhb, z_half, f_scb * inv_bin_vol,
-                                          nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, r.data());
+                        for (int32_t k = 0; k < NB; ++k) {
+                            addBoxToDensity3DAtomic(cx[N + NT + k], cy[N + NT + k], 0.0, f_hwb, f_hhb, z_half, f_scb * inv_bin_vol,
+                                                    nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, rho3d.data());
+                        }
                     }
-                }
+                } else {
+#pragma omp parallel
+                    {
+                        const int tid = omp_get_thread_num();
+                        auto& r = rho3d_tls[tid];
+                        std::fill(r.begin(), r.end(), 0.0);
+#pragma omp for schedule(static)
+                        for (int32_t k = 0; k < NT; ++k) {
+                            addBoxToDensity3D(cx[N + k], cy[N + k], z_half, f_hwt, f_hht, z_half, f_sct * inv_bin_vol,
+                                              nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, r.data());
+                        }
+#pragma omp for schedule(static)
+                        for (int32_t k = 0; k < NB; ++k) {
+                            addBoxToDensity3D(cx[N + NT + k], cy[N + NT + k], 0.0, f_hwb, f_hhb, z_half, f_scb * inv_bin_vol,
+                                              nx, ny, nz, inv_bw, inv_bh, inv_bd, bw, bh, bd, r.data());
+                        }
+                    }
 #pragma omp parallel for schedule(static)
-                for (size_t b = 0; b < n_bins_3d; ++b) {
-                    double s = 0.0;
-                    for (int t = 0; t < n_threads; ++t) s += rho3d_tls[t][b];
-                    rho3d[b] += s;
+                    for (size_t b = 0; b < n_bins_3d; ++b) {
+                        double s = 0.0;
+                        for (int t = 0; t < n_threads; ++t) s += rho3d_tls[t][b];
+                        rho3d[b] += s;
+                    }
                 }
             }
 
@@ -879,6 +1004,7 @@ GlobalPlacementState runStage1True3D(const Design& design,
             }
             cur_ovf_top = ovf_top_area / std::max(1e-12, real_top_area);
             cur_ovf_bot = ovf_bot_area / std::max(1e-12, real_bot_area);
+            cur_ovf_3d  = (ovf_top_area + ovf_bot_area) / std::max(1e-12, real_top_area + real_bot_area);
 
             if (NT > 0 || NB > 0) {
 #pragma omp parallel
@@ -957,25 +1083,33 @@ GlobalPlacementState runStage1True3D(const Design& design,
             lam = lambda_den;
         }
 
-        const double ovf_now = std::max(cur_ovf_top, cur_ovf_bot);
+        const double ovf_now = free_z ? cur_ovf_3d : std::max(cur_ovf_top, cur_ovf_bot);
         const double bin_ramp = std::clamp((0.35 - ovf_now) / 0.25, 0.0, 1.0);
         const double z_bin_w = params.z_bin_weight * bin_ramp;
-        const double den_pre_scale = params.late_sharpen_gamma
-            ? std::max(0.0078, 1.0 * bw)
-            : std::max(0.008, 1.5 * gamma_xy);
-        const double z_wl_pre_factor = std::max(z_wl_w, params.use_fda ? (0.5 * fda_w) : 0.0);
+        const double den_pre_scale = dp_opt
+            ? (params.den_pre_alpha * std::max(gamma_xy, bw))
+            : (params.late_sharpen_gamma
+                ? std::max(0.0078, 1.0 * bw)
+                : std::max(0.008, 1.5 * gamma_xy));
+        const double z_wl_pre_factor = free_z
+            ? std::max(z_wl_w, params.use_fda ? (0.5 * fda_w) : 0.0)
+            : std::max(z_wl_w, params.use_fda ? (0.5 * fda_w) : 0.0);
 
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double zn = use_3d ? (cz[i] * inv_z_half) : cz[i];
-            const double avg_a = zn * a_top[i] + (1.0 - zn) * a_bot[i];
-            const double pre_xy = 1.0 / std::max(1.0, wl_precond[i] + lam * avg_a * den_pre_scale);
+            const double cur_a = free_z ? ((delta[i] != 0) ? a_top[i] : a_bot[i])
+                                        : (zn * a_top[i] + (1.0 - zn) * a_bot[i]);
+            const double pre_xy = 1.0 / std::max(1.0, wl_precond[i] + lam * cur_a * den_pre_scale);
             out_gx[i] = (wl_gx[i] + lam * den_gx[i]) * pre_xy;
             out_gy[i] = (wl_gy[i] + lam * den_gy[i]) * pre_xy;
 
             // Smooth binarity term pushing z toward 0 or z_scale
             const double bin_g = z_bin_w * (1.0 - 2.0 * zn) / z_scale;
-            const double pre_z = 1.0 / std::max(1.0, wl_precond[i] * z_wl_pre_factor + lam * (a_top[i] + a_bot[i]) * den_pre_scale);
+            const double den_pre_z = dp_opt
+                ? (lam * cur_a * den_pre_scale)
+                : (lam * (a_top[i] + a_bot[i]) * den_pre_scale);
+            const double pre_z = 1.0 / std::max(1.0, wl_precond[i] * z_wl_pre_factor + den_pre_z);
             out_gz[i] = (wl_gz[i] + lam * den_gz[i] + bin_g) * pre_z;
         }
 #pragma omp parallel for schedule(static) if (NT + NB > 1000)
@@ -995,9 +1129,10 @@ GlobalPlacementState runStage1True3D(const Design& design,
     evalGrad(vx, vy, vz, 0.0, true, gx, gy, gz);
 
     double ak = 1.0;
-    double step_size = 0.005;
+    double step_size = dp_opt ? 0.002 : 0.005;
     double prev_hpwl = cur_hpwl;
-    const double ref_dhpwl = std::max(1.0, 0.03 * design.dieW() * std::sqrt(static_cast<double>(M)));
+    const double ref_dhpwl = std::max(1.0, (dp_opt ? params.ref_dhpwl_scale : 0.03) *
+                                           design.dieW() * std::sqrt(static_cast<double>(M)));
     AdaptiveScheduleState sched;
 
     for (int32_t i = 0; i < total_objs; ++i) {
@@ -1011,19 +1146,37 @@ GlobalPlacementState runStage1True3D(const Design& design,
     x_prev = vx;  y_prev = vy;  z_prev = vz;
     vx = x; vy = y; vz = z;
 
+    std::vector<double> x_next(total_objs), y_next(total_objs), z_next(N);
+    std::vector<double> gx_tmp(dp_opt ? total_objs : 0), gy_tmp(dp_opt ? total_objs : 0), gz_tmp(dp_opt ? N : 0);
+    const double max_disp = (params.max_disp_cap > 0.0)
+        ? params.max_disp_cap
+        : (dp_opt ? std::max(0.012, 6.0 * bw) : 0.025);
+    const double max_dz = (dp_opt ? 0.04 : 0.05) * z_scale;
+
     int iters_done = 0;
     for (int iter = 1; iter <= params.max_iters_stage1; ++iter) {
         iters_done = iter;
-        const double ovf = std::max(cur_ovf_top, cur_ovf_bot);
-        if (params.late_sharpen_gamma) {
+        const double ovf = free_z ? cur_ovf_3d : std::max(cur_ovf_top, cur_ovf_bot);
+        if (dp_opt) {
+            gamma_xy = computeGammaDreamPlace(ovf, bw, params.gamma_scale);
+            if (free_z) {
+                const double t_ovf = std::clamp((ovf - 0.05) / 0.85, 0.0, 1.0);
+                gamma_z_norm = 0.04 + (params.gamma_z_ratio - 0.04) * t_ovf;
+            }
+        } else if (params.late_sharpen_gamma) {
             const double coef = std::clamp(20.0 * (ovf - 0.10), -1.0, 1.0);
             gamma_xy = (1.4 * params.gamma_scale * bw) * std::pow(10.0, 0.5 * coef);
         } else {
             const double t_ovf = std::clamp((ovf - 0.04) / 0.86, 0.0, 1.0);
             gamma_xy = sched.gamma_tighten * gamma_min_xy * std::pow(gamma_max_xy / gamma_min_xy, t_ovf);
+            if (free_z) {
+                gamma_z_norm = 0.05 + (params.gamma_z_ratio - 0.05) * t_ovf;
+            }
         }
 
-        evalGrad(vx, vy, vz, lambda_den, false, gx, gy, gz);
+        if (!dp_opt || iter == 1) {
+            evalGrad(vx, vy, vz, lambda_den, false, gx, gy, gz);
+        }
 
         double dv2 = 0.0, dg2 = 0.0;
 #pragma omp parallel for reduction(+ : dv2, dg2) schedule(static) if (N > 2000)
@@ -1039,34 +1192,68 @@ GlobalPlacementState runStage1True3D(const Design& design,
         }
         if (dv2 > 1e-24 && dg2 > 1e-24) {
             double lip_step = std::sqrt(dv2 / dg2);
-            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, 0.04);
+            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, dp_opt ? 0.03 : 0.04);
         }
 
         const double ak_next = 0.5 * (1.0 + std::sqrt(1.0 + 4.0 * ak * ak));
         const double beta = (ak - 1.0) / ak_next;
 
-        std::vector<double> x_next(total_objs), y_next(total_objs), z_next(N);
-        const double max_disp = 0.025;
-        const double max_dz = 0.05 * z_scale;
+        auto takeCandidateStep = [&](double alpha_s) {
 #pragma omp parallel for schedule(static) if (total_objs > 2000)
-        for (int32_t i = 0; i < total_objs; ++i) {
-            double dx = -step_size * gx[i];
-            double dy = -step_size * gy[i];
-            const double norm = std::hypot(dx, dy);
-            if (norm > max_disp) {
-                const double sc = max_disp / norm;
-                dx *= sc;
-                dy *= sc;
+            for (int32_t i = 0; i < total_objs; ++i) {
+                double dx = -alpha_s * gx[i];
+                double dy = -alpha_s * gy[i];
+                const double norm = std::hypot(dx, dy);
+                if (norm > max_disp) {
+                    const double sc = max_disp / norm;
+                    dx *= sc;
+                    dy *= sc;
+                }
+                x_next[i] = vx[i] + dx;
+                y_next[i] = vy[i] + dy;
             }
-            x_next[i] = vx[i] + dx;
-            y_next[i] = vy[i] + dy;
-        }
 #pragma omp parallel for schedule(static) if (N > 2000)
-        for (int32_t i = 0; i < N; ++i) {
-            double dz = std::clamp(-step_size * gz[i], -max_dz, max_dz);
-            z_next[i] = vz[i] + dz;
+            for (int32_t i = 0; i < N; ++i) {
+                double dz = std::clamp(-alpha_s * gz[i], -max_dz, max_dz);
+                z_next[i] = vz[i] + dz;
+            }
+            clampCoords(x_next, y_next, z_next);
+        };
+
+        if (dp_opt) {
+            // Fast 2-trial Lipschitz backtrack (avoids 4x evalGrad overhead on smooth iterations)
+            double alpha_k = step_size;
+            for (int bt = 0; bt < 2; ++bt) {
+                takeCandidateStep(alpha_k);
+                // Re-use gx_tmp for gradient at x_next to check Lipschitz condition
+                evalGrad(x_next, y_next, z_next, lambda_den, false, gx_tmp, gy_tmp, gz_tmp);
+                double ldv2 = 0.0, ldg2 = 0.0;
+#pragma omp parallel for reduction(+ : ldv2, ldg2) schedule(static) if (N > 2000)
+                for (int32_t i = 0; i < N; ++i) {
+                    const double dx = x_next[i] - vx[i];
+                    const double dy = y_next[i] - vy[i];
+                    const double dz = z_next[i] - vz[i];
+                    const double dgx = gx_tmp[i] - gx[i];
+                    const double dgy = gy_tmp[i] - gy[i];
+                    const double dgz = gz_tmp[i] - gz[i];
+                    ldv2 += dx * dx + dy * dy + dz * dz;
+                    ldg2 += dgx * dgx + dgy * dgy + dgz * dgz;
+                }
+                if (ldv2 > 1e-24 && ldg2 > 1e-24) {
+                    const double est_lip = std::sqrt(ldv2 / ldg2);
+                    if (est_lip >= 0.80 * alpha_k || alpha_k <= 2e-4) {
+                        step_size = std::clamp(std::min(est_lip, 1.35 * alpha_k), 1e-4, 0.03);
+                        break;
+                    }
+                    alpha_k = std::max(1e-4, 0.90 * est_lip);
+                    step_size = alpha_k;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            takeCandidateStep(step_size);
         }
-        clampCoords(x_next, y_next, z_next);
         ak = ak_next;
 
         x_prev = vx; y_prev = vy; z_prev = vz;
@@ -1087,24 +1274,31 @@ GlobalPlacementState runStage1True3D(const Design& design,
         y.swap(y_next);
         z.swap(z_next);
 
-        const double mu = sched.updateDensityMultiplier(cur_hpwl, prev_hpwl, ref_dhpwl,
-                                                        ovf, params.adaptive_schedule);
+        if (dp_opt) {
+            evalGrad(vx, vy, vz, lambda_den, false, gx, gy, gz);
+        }
+
+        const double mu = dp_opt
+            ? updateDensityMultiplierDreamPlace(cur_hpwl, prev_hpwl, ref_dhpwl, ovf)
+            : sched.updateDensityMultiplier(cur_hpwl, prev_hpwl, ref_dhpwl,
+                                              ovf, params.adaptive_schedule);
         lambda_den *= mu;
         prev_hpwl = cur_hpwl;
 
         if (params.verbose && (iter % 50 == 0 || iter == 1)) {
             int32_t n_top = 0;
             for (int32_t i = 0; i < N; ++i) n_top += delta[i];
-            std::printf("  [Stage1-3D%s] iter=%3d BiHPWL=%.0f ovf=(%.3f,%.3f) top=%d step=%.4f lam=%.2e\n",
+            std::printf("  [Stage1-3D%s] iter=%3d BiHPWL=%.0f ovf=(%.3f,%.3f|3d:%.3f) top=%d step=%.4f lam=%.2e g=%.4f\n",
                         use_3d ? "+3DFFT" : "+2D",
-                        iter, cur_hpwl, cur_ovf_top, cur_ovf_bot, n_top, step_size, lambda_den);
+                        iter, cur_hpwl, cur_ovf_top, cur_ovf_bot, cur_ovf_3d, n_top, step_size, lambda_den, gamma_xy);
         }
 
-        if (iter >= 60 && std::max(cur_ovf_top, cur_ovf_bot) < params.stop_overflow) {
+        const double stop_ovf_now = free_z ? cur_ovf_3d : std::max(cur_ovf_top, cur_ovf_bot);
+        if (iter >= 60 && stop_ovf_now < params.stop_overflow) {
             if (params.verbose) {
-                std::printf("  [Stage1-3D%s] converged at iter=%d BiHPWL=%.0f ovf=(%.3f, %.3f)\n",
+                std::printf("  [Stage1-3D%s] converged at iter=%d BiHPWL=%.0f ovf=(%.3f, %.3f | 3d:%.3f)\n",
                             use_3d ? "+3DFFT" : "+2D",
-                            iter, cur_hpwl, cur_ovf_top, cur_ovf_bot);
+                            iter, cur_hpwl, cur_ovf_top, cur_ovf_bot, cur_ovf_3d);
             }
             break;
         }
@@ -1117,7 +1311,7 @@ GlobalPlacementState runStage1True3D(const Design& design,
     out.tx.assign(M, 0.5 * (design.die_lx + design.die_ux));
     out.ty.assign(M, 0.5 * (design.die_ly + design.die_uy));
     out.iters_stage1 = iters_done;
-    out.final_ovf_stage1 = std::max(cur_ovf_top, cur_ovf_bot);
+    out.final_ovf_stage1 = free_z ? cur_ovf_3d : std::max(cur_ovf_top, cur_ovf_bot);
     for (int32_t i = 0; i < N; ++i) {
         out.x[i] = design.die_lx + x[i] / S;
         out.y[i] = design.die_ly + y[i] / S;

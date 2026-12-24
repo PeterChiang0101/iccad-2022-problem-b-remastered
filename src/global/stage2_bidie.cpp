@@ -225,7 +225,9 @@ void runStage2BiDie(const Design& design,
     const double t_miny = (design.termMinY() - origin_y) * S;
     const double t_maxy = (design.termMaxY() - origin_y) * S;
 
-    const double target_den = params.target_density;
+    const double target_den = (params.stage2_target_density > 0.0)
+        ? params.stage2_target_density
+        : params.target_density;
     const int max_fillers = std::max(256, std::min(N, 60000));
     const FillerSpec fspec_top = makeFillers(std::max(0.0, target_den * die_area - real_area_top),
                                              avg_wt, avg_ht, max_fillers);
@@ -262,10 +264,27 @@ void runStage2BiDie(const Design& design,
     makeFillerGeom(fspec_bot,  fb_hw, fb_hh, fb_a, fb_sc);
     makeFillerGeom(fspec_term, fm_hw, fm_hh, fm_a, fm_sc);
 
+    const bool dp_opt = params.dreamplace_opt;
     const InstToPinMap inst_to_pin = buildInstToPinMap(design);
-    std::vector<double> wl_precond(N, 1.0);
-    for (int32_t i = 0; i < N; ++i) {
-        wl_precond[i] = std::max(1.0, static_cast<double>(inst_to_pin.start[i + 1] - inst_to_pin.start[i]));
+    std::vector<double> wl_precond = dp_opt
+        ? buildHyperedgeWLPrecond(design)
+        : std::vector<double>(N, 1.0);
+    if (!dp_opt) {
+        for (int32_t i = 0; i < N; ++i) {
+            wl_precond[i] = std::max(1.0, static_cast<double>(inst_to_pin.start[i + 1] - inst_to_pin.start[i]));
+        }
+    }
+    std::vector<double> term_wl_precond(C, 2.0);
+    if (dp_opt) {
+        for (int32_t c = 0; c < C; ++c) {
+            const int32_t n = cross_nets[c];
+            int nt = 0, nb = 0;
+            for (int32_t p = design.net_pin_start[n]; p < design.net_pin_start[n + 1]; ++p) {
+                if (inst_die[design.net_pins[p].inst_id] == Die::Top) ++nt;
+                else ++nb;
+            }
+            term_wl_precond[c] = std::max(0.2, 1.0 / std::max(1, nt) + 1.0 / std::max(1, nb));
+        }
     }
 
     std::mt19937 rng(params.seed + 1337);
@@ -359,7 +378,7 @@ void runStage2BiDie(const Design& design,
     double lam_top = 0.0, lam_bot = 0.0, lam_term = 0.0;
     const double gamma_min_s2 = 0.36 * params.gamma_scale * bw;
     const double gamma_max_s2 = std::max(3.8 * params.gamma_scale * bw, 0.018 * params.gamma_scale);
-    double gamma = gamma_max_s2;
+    double gamma = dp_opt ? computeGammaDreamPlace(1.0, bw, params.gamma_scale) : gamma_max_s2;
 
     auto evalGrad = [&](const std::vector<double>& cx,
                         const std::vector<double>& cy,
@@ -643,9 +662,11 @@ void runStage2BiDie(const Design& design,
             lam_term = use_term_field ? (params.term_den_scale * r0 * wm / std::max(1e-18, dm)) : 0.0;
         }
 
-        const double den_pre_scale = params.late_sharpen_gamma
-            ? std::max(0.0078, 1.0 * bw)
-            : std::max(0.008, 1.5 * gamma);
+        const double den_pre_scale = dp_opt
+            ? (params.den_pre_alpha * std::max(gamma, bw))
+            : (params.late_sharpen_gamma
+                ? std::max(0.0078, 1.0 * bw)
+                : std::max(0.008, 1.5 * gamma));
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double lam = (inst_die[i] == Die::Top) ? lam_top : lam_bot;
@@ -655,7 +676,8 @@ void runStage2BiDie(const Design& design,
         }
 #pragma omp parallel for schedule(static) if (C > 1000)
         for (int32_t c = 0; c < C; ++c) {
-            const double pre = 1.0 / std::max(2.0, 2.0 + lam_term * t_area * den_pre_scale);
+            const double tw = term_wl_precond[c];
+            const double pre = 1.0 / std::max(dp_opt ? 1.0 : 2.0, tw + lam_term * t_area * den_pre_scale);
             out_gx[off_term + c] = (wl_gx[off_term + c] + lam_term * den_gx[off_term + c]) * pre;
             out_gy[off_term + c] = (wl_gy[off_term + c] + lam_term * den_gy[off_term + c]) * pre;
         }
@@ -689,9 +711,10 @@ void runStage2BiDie(const Design& design,
     evalGrad(vx, vy, true, gx, gy);
 
     double ak = 1.0;
-    double step_size = 0.003;
+    double step_size = dp_opt ? 0.002 : 0.003;
     double prev_hpwl = cur_hpwl;
-    const double ref_dhpwl = std::max(1.0, 0.025 * design.dieW() * std::sqrt(static_cast<double>(M)));
+    const double ref_dhpwl = std::max(1.0, (dp_opt ? params.ref_dhpwl_scale : 0.025) *
+                                           design.dieW() * std::sqrt(static_cast<double>(M)));
 
     for (int32_t i = 0; i < total_objs; ++i) {
         x[i] = vx[i] - step_size * gx[i];
@@ -702,11 +725,27 @@ void runStage2BiDie(const Design& design,
     x_prev = vx;  y_prev = vy;
     vx = x; vy = y;
 
+    std::vector<double> x_next(total_objs), y_next(total_objs);
+    std::vector<double> gx_tmp(dp_opt ? total_objs : 0), gy_tmp(dp_opt ? total_objs : 0);
+    const double max_disp = (params.max_disp_cap > 0.0)
+        ? params.max_disp_cap
+        : (dp_opt ? std::max(0.012, 6.0 * bw) : 0.020);
+
+    // Best low-overflow snapshot & divergence guard (prevents late-stage lam blowup on giant-cell dies)
+    std::vector<double> snap_x, snap_y;
+    double best_snap_score = std::numeric_limits<double>::infinity();
+    double best_snap_hpwl  = std::numeric_limits<double>::infinity();
+    double best_snap_ovf   = 1.0;
+    double best_ovf_seen   = 1.0;
+    int ovf_stall_iters    = 0;
+
     int iters_done = 0;
     for (int iter = 1; iter <= params.max_iters_stage2; ++iter) {
         iters_done = iter;
         const double ovf = std::max(cur_ovf_top, cur_ovf_bot);
-        if (params.late_sharpen_gamma) {
+        if (dp_opt) {
+            gamma = computeGammaDreamPlace(ovf, bw, params.gamma_scale);
+        } else if (params.late_sharpen_gamma) {
             const double coef = std::clamp(20.0 * (ovf - 0.10), -1.0, 1.0);
             gamma = (1.2 * params.gamma_scale * bw) * std::pow(10.0, 0.5 * coef);
         } else {
@@ -714,7 +753,9 @@ void runStage2BiDie(const Design& design,
             gamma = gamma_min_s2 * std::pow(gamma_max_s2 / gamma_min_s2, t_ovf);
         }
 
-        evalGrad(vx, vy, false, gx, gy);
+        if (!dp_opt || iter == 1) {
+            evalGrad(vx, vy, false, gx, gy);
+        }
 
         double dv2 = 0.0, dg2 = 0.0;
 #pragma omp parallel for reduction(+ : dv2, dg2) schedule(static) if (N + C > 2000)
@@ -728,28 +769,60 @@ void runStage2BiDie(const Design& design,
         }
         if (dv2 > 1e-24 && dg2 > 1e-24) {
             const double lip_step = std::sqrt(dv2 / dg2);
-            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, 0.035);
+            step_size = std::clamp(std::min(lip_step, 1.35 * step_size), 1e-4, dp_opt ? 0.028 : 0.035);
         }
 
         const double ak_next = 0.5 * (1.0 + std::sqrt(1.0 + 4.0 * ak * ak));
         const double beta = (ak - 1.0) / ak_next;
 
-        std::vector<double> x_next(total_objs), y_next(total_objs);
-        const double max_disp = 0.020;
+        auto takeStep = [&](double alpha_s) {
 #pragma omp parallel for schedule(static) if (total_objs > 2000)
-        for (int32_t i = 0; i < total_objs; ++i) {
-            double dx = -step_size * gx[i];
-            double dy = -step_size * gy[i];
-            const double norm = std::hypot(dx, dy);
-            if (norm > max_disp) {
-                const double sc = max_disp / norm;
-                dx *= sc;
-                dy *= sc;
+            for (int32_t i = 0; i < total_objs; ++i) {
+                double dx = -alpha_s * gx[i];
+                double dy = -alpha_s * gy[i];
+                const double norm = std::hypot(dx, dy);
+                if (norm > max_disp) {
+                    const double sc = max_disp / norm;
+                    dx *= sc;
+                    dy *= sc;
+                }
+                x_next[i] = vx[i] + dx;
+                y_next[i] = vy[i] + dy;
             }
-            x_next[i] = vx[i] + dx;
-            y_next[i] = vy[i] + dy;
+            clampAll(x_next, y_next);
+        };
+
+        if (dp_opt) {
+            // Backtrack only when step severely overshoots (avoids 4x evalGrad overhead on smooth steps)
+            double alpha_k = step_size;
+            for (int bt = 0; bt < 2; ++bt) {
+                takeStep(alpha_k);
+                evalGrad(x_next, y_next, false, gx_tmp, gy_tmp);
+                double ldv2 = 0.0, ldg2 = 0.0;
+#pragma omp parallel for reduction(+ : ldv2, ldg2) schedule(static) if (N + C > 2000)
+                for (int32_t i = 0; i < N + C; ++i) {
+                    const double dx = x_next[i] - vx[i];
+                    const double dy = y_next[i] - vy[i];
+                    const double dgx = gx_tmp[i] - gx[i];
+                    const double dgy = gy_tmp[i] - gy[i];
+                    ldv2 += dx * dx + dy * dy;
+                    ldg2 += dgx * dgx + dgy * dgy;
+                }
+                if (ldv2 > 1e-24 && ldg2 > 1e-24) {
+                    const double est_lip = std::sqrt(ldv2 / ldg2);
+                    if (est_lip >= 0.80 * alpha_k || alpha_k <= 2e-4) {
+                        step_size = std::clamp(std::min(est_lip, 1.35 * alpha_k), 1e-4, 0.028);
+                        break;
+                    }
+                    alpha_k = std::max(1e-4, 0.90 * est_lip);
+                    step_size = alpha_k;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            takeStep(step_size);
         }
-        clampAll(x_next, y_next);
         ak = ak_next;
 
         x_prev = vx; y_prev = vy;
@@ -765,8 +838,17 @@ void runStage2BiDie(const Design& design,
         x.swap(x_next);
         y.swap(y_next);
 
-        const double dhpwl = cur_hpwl - prev_hpwl;
-        double mu_base = std::clamp(std::pow(1.05, 1.0 - dhpwl / ref_dhpwl), 1.005, 1.06);
+        if (dp_opt) {
+            evalGrad(vx, vy, false, gx, gy);
+        }
+
+        double mu_base = dp_opt
+            ? updateDensityMultiplierDreamPlace(cur_hpwl, prev_hpwl, ref_dhpwl, ovf)
+            : std::clamp(std::pow(1.05, 1.0 - (cur_hpwl - prev_hpwl) / ref_dhpwl), 1.005, 1.06);
+        const double max_ovf_cur = std::max(cur_ovf_top, cur_ovf_bot);
+        if (max_ovf_cur < 0.09 && !snap_x.empty() && cur_hpwl > 1.015 * best_snap_hpwl) {
+            mu_base = std::min(mu_base, 1.010);
+        }
         if (cur_ovf_top > params.stop_overflow * 0.85) lam_top *= mu_base;
         if (cur_ovf_bot > params.stop_overflow * 0.85) lam_bot *= mu_base;
         if (use_term_field && cur_ovf_term > 0.08) lam_term *= mu_base;
@@ -779,6 +861,24 @@ void runStage2BiDie(const Design& design,
 
         const double mean_ovf = 0.5 * (cur_ovf_top + cur_ovf_bot);
         const double max_ovf  = std::max(cur_ovf_top, cur_ovf_bot);
+        const double snap_lim = std::max(0.085, params.stop_overflow + 0.030);
+        if (iter >= 35 && max_ovf <= snap_lim) {
+            const double excess = std::max(0.0, max_ovf - params.stop_overflow);
+            const double score = cur_hpwl * (1.0 + 3.0 * excess);
+            if (score < best_snap_score) {
+                best_snap_score = score;
+                best_snap_hpwl  = cur_hpwl;
+                best_snap_ovf   = max_ovf;
+                snap_x = x;
+                snap_y = y;
+            }
+        }
+        if (max_ovf < best_ovf_seen - 0.002) {
+            best_ovf_seen = max_ovf;
+            ovf_stall_iters = 0;
+        } else if (max_ovf <= snap_lim) {
+            ++ovf_stall_iters;
+        }
         if (iter >= 35 && ((max_ovf < params.stop_overflow) ||
                            (mean_ovf < params.stop_overflow && max_ovf < params.stop_overflow * 1.15))) {
             if (params.verbose) {
@@ -787,6 +887,23 @@ void runStage2BiDie(const Design& design,
             }
             break;
         }
+        if (iter >= 80 && !snap_x.empty() &&
+            ((cur_hpwl > 1.10 * best_snap_hpwl && max_ovf <= snap_lim) ||
+             (ovf_stall_iters >= 40 && max_ovf <= snap_lim))) {
+            x.swap(snap_x);
+            y.swap(snap_y);
+            cur_hpwl = best_snap_hpwl;
+            if (params.verbose) {
+                std::printf("  [Stage2-2D] early-stop restore at iter=%d best_HPWL=%.0f best_ovf=%.3f (stall=%d)\n",
+                            iter, best_snap_hpwl, best_snap_ovf, ovf_stall_iters);
+            }
+            break;
+        }
+    }
+    if (!snap_x.empty() && cur_hpwl > 1.02 * best_snap_hpwl &&
+        best_snap_ovf <= params.stop_overflow + 0.015) {
+        x.swap(snap_x);
+        y.swap(snap_y);
     }
 
     if (params.polish_iters > 0) {

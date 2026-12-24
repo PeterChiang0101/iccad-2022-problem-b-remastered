@@ -307,6 +307,37 @@ inline void projectZFeasible(std::vector<double>& z,
     }
 }
 
+inline std::vector<double> buildHyperedgeWLPrecond(const Design& d) {
+    const int32_t N = d.numInsts();
+    std::vector<double> pre(N, 0.0);
+    for (int32_t i = 0; i < N; ++i) {
+        double s = 0.0;
+        for (int32_t ip = d.inst_pin_start[i]; ip < d.inst_pin_start[i + 1]; ++ip) {
+            const int32_t deg = d.netDegree(d.inst_pins[ip].net_id);
+            if (deg >= 2) {
+                s += 1.0 / static_cast<double>(deg - 1);
+            }
+        }
+        pre[i] = std::max(0.1, s);
+    }
+    return pre;
+}
+
+// RePlAce / DREAMPlace density multiplier update allowing gentle back-off early
+// while preventing limit cycles below ovf = 0.25.
+inline double updateDensityMultiplierDreamPlace(double cur_hpwl, double prev_hpwl,
+                                                  double ref_dhpwl, double cur_ovf) noexcept {
+    const double dhpwl = cur_hpwl - prev_hpwl;
+    const double mu_min = (cur_ovf >= 0.25) ? 0.97 : 1.003;
+    return std::clamp(std::pow(1.04, 1.0 - dhpwl / std::max(1.0, ref_dhpwl)), mu_min, 1.04);
+}
+
+// Compute WA smoothing gamma from overflow using DREAMPlace-style log schedule.
+inline double computeGammaDreamPlace(double ovf, double bw, double gamma_scale) noexcept {
+    const double coef = std::clamp(20.0 * (ovf - 0.10), -1.0, 1.0);
+    return (1.6 * gamma_scale * bw) * std::pow(10.0, 0.65 * coef);
+}
+
 // Adaptive optimization controller monitoring overflow reduction rate and HPWL progression.
 struct AdaptiveScheduleState {
     double prev_ovf = 1.0;
