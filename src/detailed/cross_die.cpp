@@ -447,7 +447,7 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
         std::vector<TermChange> best_tchanges;
         best_shifts_cd.clear();
 
-        for (int32_t r = std::max(0, br0 - 1); r <= std::min(bot_ridx.R - 1, br0 + 1); ++r) {
+        for (int32_t r = std::max(0, br0 - 2); r <= std::min(bot_ridx.R - 1, br0 + 2); ++r) {
             const auto& rc = bot_ridx.rows[r];
             const int32_t rsz = static_cast<int32_t>(rc.size());
             auto it = std::lower_bound(rc.begin(), rc.end(), cx, [&](int32_t cid, Coord val) {
@@ -455,7 +455,7 @@ void runCrossDieDetailedPass(const Design& design, Placement& pl,
             });
             const int32_t pos = static_cast<int32_t>(it - rc.begin());
 
-            for (int32_t idx = std::max(0, pos - 2); idx < std::min(rsz, pos + 2); ++idx) {
+            for (int32_t idx = std::max(0, pos - 4); idx < std::min(rsz, pos + 4); ++idx) {
                 const int32_t v = rc[idx];
                 const Area atv = design.cellArea(v, Die::Top);
                 const Area abv = design.cellArea(v, Die::Bottom);
@@ -589,20 +589,20 @@ void runDetailedPlacement(const Design& design,
         ridx[1].build(design, pl, Die::Top);
 
         // Selective pass counts: taper unproductive passes after outer iteration 0
-        const int opt_p = (params.selective_policy && outer >= 1 && prev_gain_opt < 0.00003)
+        const int opt_p = (params.selective_policy && outer >= 1 && prev_gain_opt < 0.00001)
             ? std::min(1, params.optimal_region_passes)
             : params.optimal_region_passes;
-        const int re_p = (params.selective_policy && outer >= 1 && prev_gain_re < 0.00003)
+        const int re_p = (params.selective_policy && outer >= 1 && prev_gain_re < 0.00002)
             ? std::min(1, params.reinsert_passes)
             : params.reinsert_passes;
-        const int win_p = (params.selective_policy && outer >= 1 && prev_gain_win < 0.00003)
+        const int win_p = (params.selective_policy && outer >= 1 && prev_gain_win < 0.00002)
             ? std::min(1, params.window_passes)
             : params.window_passes;
-        const bool run_win4 = !(params.selective_policy && outer >= 2 && prev_gain_win < 0.00002);
-        const int ism_p = (params.selective_policy && outer >= 2 && prev_gain_ism < 0.00002)
+        const bool run_win4 = !(params.selective_policy && outer >= 2 && prev_gain_win < 0.000015);
+        const int ism_p = (params.selective_policy && outer >= 2 && prev_gain_ism < 0.000015)
             ? 0
-            : ((params.selective_policy && outer >= 1 && prev_gain_ism < 0.00003) ? std::min(1, params.ism_passes) : params.ism_passes);
-        const int cd_p = (params.selective_policy && outer >= 1 && prev_gain_cd < 0.00003)
+            : ((params.selective_policy && outer >= 1 && prev_gain_ism < 0.00002) ? std::min(1, params.ism_passes) : params.ism_passes);
+        const int cd_p = (params.selective_policy && outer >= 1 && prev_gain_cd < 0.00001)
             ? std::min(1, params.cross_die_passes)
             : params.cross_die_passes;
 
@@ -661,21 +661,30 @@ void runDetailedPlacement(const Design& design,
         HPWL h7 = computeHPWL(design, pl);
         prev_gain_cd = relGain(h6, h7);
 
+        const HPWL pre_tp_hpwl = computeHPWL(design, pl);
+        const auto saved_tx = pl.term_x;
+        const auto saved_ty = pl.term_y;
         TerminalPlacerParams tp;
         tp.swap_passes = 8;
         tp.search_radius = 6;
         tp.offgrid_passes = 4;
         tp.verbose = false;
         placeTerminals(design, pl, tp);
+        HPWL after_tp_hpwl = computeHPWL(design, pl);
+        if (after_tp_hpwl > pre_tp_hpwl) {
+            pl.term_x = saved_tx;
+            pl.term_y = saved_ty;
+            after_tp_hpwl = pre_tp_hpwl;
+        }
 
-        cur_hpwl = computeHPWL(design, pl);
+        cur_hpwl = after_tp_hpwl;
         const double gain_pct = 100.0 * static_cast<double>(outer_start - cur_hpwl) /
                                 std::max<double>(1.0, static_cast<double>(outer_start));
         if (params.verbose) {
             std::printf("  [Detailed] outer=%d HPWL=%lld (delta=-%.2f%%)\n",
                         outer + 1, static_cast<long long>(cur_hpwl), gain_pct);
         }
-        if (gain_pct < 0.015) break;
+        if (gain_pct < 0.010) break;
     }
 }
 

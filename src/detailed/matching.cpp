@@ -88,7 +88,7 @@ void runIndependentSetMatching(const Design& design, Die die, Placement& pl,
     std::vector<int32_t> net_mark(design.numNets(), 0);
     int32_t mark_id = 0;
 
-    constexpr int kMaxSetSize = 24;
+    constexpr int kMaxSetSize = 32;
     const Coord max_dx = static_cast<Coord>(std::max(8.0 * avg_w, 400.0));
 
     std::vector<int32_t> iset;

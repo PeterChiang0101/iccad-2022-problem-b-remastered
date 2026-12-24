@@ -362,7 +362,10 @@ double refinePartitionGeometryAware(const Design& design,
     const double tmax_y = design.termMaxY();
 
     // Spatial bin grid for local die density balance & local 2-cell swaps (over active core!)
-    const int B = std::max(2, std::min(params.bin_dim, static_cast<int>(std::sqrt(std::max(1, N)) / 2)));
+    const int eff_bin_dim = (params.bin_dim > 0)
+        ? params.bin_dim
+        : ((N > 150000) ? 40 : ((N > 50000) ? 32 : 16));
+    const int B = std::max(2, std::min(eff_bin_dim, static_cast<int>(std::sqrt(std::max(1, N)) / 2)));
     const int n_bins = B * B;
     const double box_lx = state.core.active ? static_cast<double>(state.core.lx) : static_cast<double>(design.die_lx);
     const double box_ly = state.core.active ? static_cast<double>(state.core.ly) : static_cast<double>(design.die_ly);
@@ -939,6 +942,8 @@ double refinePartitionGeometryAware(const Design& design,
 
             // Gather top-gain Bottom candidates across the 3x3 neighboring bins around `b`
             neigh_bots.clear();
+            const size_t take_cap = (N > 60000) ? 32 : 16;
+            const int try_cap = (N > 60000) ? 36 : 20;
             for (int dy = -1; dy <= 1; ++dy) {
                 const int nby = by0 + dy;
                 if (nby < 0 || nby >= B) continue;
@@ -946,7 +951,7 @@ double refinePartitionGeometryAware(const Design& design,
                     const int nbx = bx0 + dx;
                     if (nbx < 0 || nbx >= B) continue;
                     const auto& bb = b_bots[nby * B + nbx];
-                    const size_t take = std::min<size_t>(bb.size(), 16);
+                    const size_t take = std::min<size_t>(bb.size(), take_cap);
                     for (size_t k = 0; k < take; ++k) {
                         if (inst_die[bb[k]] == Die::Bottom) neigh_bots.push_back(bb[k]);
                     }
@@ -957,7 +962,7 @@ double refinePartitionGeometryAware(const Design& design,
                 return solo_gain[a] < solo_gain[c];
             });
 
-            const size_t top_limit = std::min<size_t>(tops.size(), neigh_bots.size() + 16);
+            const size_t top_limit = std::min<size_t>(tops.size(), neigh_bots.size() + take_cap);
             for (size_t ti = 0; ti < top_limit; ++ti) {
                 const int32_t u = tops[ti];
                 if (inst_die[u] != Die::Top) continue;
@@ -969,7 +974,7 @@ double refinePartitionGeometryAware(const Design& design,
                 const Area abu = design.cellArea(u, Die::Bottom);
 
                 int tried = 0;
-                for (size_t bi = 0; bi < neigh_bots.size() && tried < 20; ++bi) {
+                for (size_t bi = 0; bi < neigh_bots.size() && tried < try_cap; ++bi) {
                     const int32_t v = neigh_bots[bi];
                     if (inst_die[v] != Die::Bottom) continue;
                     if (solo_gain[u] + solo_gain[v] > 450.0) break;
@@ -1063,7 +1068,10 @@ double refinePartitionGeometryAware(const Design& design,
             std::shuffle(seed_cells.begin(), seed_cells.end(), rng);
 
             size_t cur_et = 0, cur_eb = 0;
-            const size_t max_seeds = std::min<size_t>(seed_cells.size(), 4500);
+            const size_t seed_budget = (params.max_burst_seeds > 0)
+                ? static_cast<size_t>(params.max_burst_seeds)
+                : std::max<size_t>(4500, std::min<size_t>(20000, static_cast<size_t>(N / 8)));
+            const size_t max_seeds = std::min<size_t>(seed_cells.size(), seed_budget);
 
             auto addNeighborsToFrontier = [&](int32_t cid, int32_t bid) {
                 for (int32_t idx = design.inst_net_start[cid]; idx < design.inst_net_start[cid + 1]; ++idx) {
@@ -1136,7 +1144,8 @@ double refinePartitionGeometryAware(const Design& design,
                                     const auto& pool = b_evict_top[nby * B + nbx];
                                     int loc_t = 0;
                                     for (int32_t c : pool) {
-                                        if (loc_t >= 3) break;
+                                        if (loc_t >= 2 || tried >= 10) break;
+                                        if (best_step_obj < 1e30 && w_obj + solo_gain[c] > best_step_obj + 600.0) break;
                                         if (c == w || inst_die[c] != Die::Top || lock_stamp[c] == burst_id) continue;
                                         if (ntop - design.cellArea(c, Die::Top) > max_top) continue;
                                         if (nbot + design.cellArea(c, Die::Bottom) > max_bot) continue;
@@ -1156,6 +1165,7 @@ double refinePartitionGeometryAware(const Design& design,
                                 while (cur_et < evict_top.size() && inst_die[evict_top[cur_et]] != Die::Top) ++cur_et;
                                 for (size_t k = cur_et; k < evict_top.size() && tried < 6; ++k) {
                                     const int32_t c = evict_top[k];
+                                    if (best_step_obj < 1e30 && w_obj + solo_gain[c] > best_step_obj + 600.0) break;
                                     if (c == w || inst_die[c] != Die::Top || lock_stamp[c] == burst_id) continue;
                                     if (ntop - design.cellArea(c, Die::Top) > max_top) continue;
                                     if (nbot + design.cellArea(c, Die::Bottom) > max_bot) continue;
@@ -1183,7 +1193,8 @@ double refinePartitionGeometryAware(const Design& design,
                                     const auto& pool = b_evict_bot[nby * B + nbx];
                                     int loc_t = 0;
                                     for (int32_t c : pool) {
-                                        if (loc_t >= 3) break;
+                                        if (loc_t >= 2 || tried >= 10) break;
+                                        if (best_step_obj < 1e30 && w_obj + solo_gain[c] > best_step_obj + 600.0) break;
                                         if (c == w || inst_die[c] != Die::Bottom || lock_stamp[c] == burst_id) continue;
                                         if (ntop + design.cellArea(c, Die::Top) > max_top) continue;
                                         if (nbot - design.cellArea(c, Die::Bottom) > max_bot) continue;
@@ -1202,6 +1213,7 @@ double refinePartitionGeometryAware(const Design& design,
                                 while (cur_eb < evict_bot.size() && inst_die[evict_bot[cur_eb]] != Die::Bottom) ++cur_eb;
                                 for (size_t k = cur_eb; k < evict_bot.size() && tried < 6; ++k) {
                                     const int32_t c = evict_bot[k];
+                                    if (best_step_obj < 1e30 && w_obj + solo_gain[c] > best_step_obj + 600.0) break;
                                     if (c == w || inst_die[c] != Die::Bottom || lock_stamp[c] == burst_id) continue;
                                     if (ntop + design.cellArea(c, Die::Top) > max_top) continue;
                                     if (nbot - design.cellArea(c, Die::Bottom) > max_bot) continue;
@@ -1282,7 +1294,7 @@ double refinePartitionGeometryAware(const Design& design,
                     ++committed_bursts;
                 }
             }
-            if (committed_bursts == 0) break;
+            if (committed_bursts == 0 || (N > 60000 && committed_bursts < 10)) break;
         }
     }
 

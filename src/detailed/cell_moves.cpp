@@ -69,8 +69,12 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                                              static_cast<double>(opt_cy - ridx.start_y) / ridx.row_h)),
                                          0, ridx.R - 1);
 
-        int32_t r_begin = std::max(r_lo, r_mid - 4);
-        int32_t r_end   = std::min(r_hi, r_mid + 4);
+        const bool outside_opt = (pl.inst_x[i] < opt_lx || pl.inst_x[i] > opt_ux ||
+                                  pl.inst_y[i] < opt_ly || pl.inst_y[i] > opt_uy);
+        const int32_t r_rad = outside_opt ? 6 : 4;
+        const int32_t p_rad = outside_opt ? 6 : 4;
+        int32_t r_begin = std::max(r_lo, r_mid - r_rad);
+        int32_t r_end   = std::min(r_hi, r_mid + r_rad);
 
         Coord i_lo = 0, i_hi = 0;
         ridx.slotBounds(design, pl, i, i_lo, i_hi);
@@ -81,8 +85,6 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
         int32_t best_r = -1, best_ins_pos = -1, best_j = -1;
         Coord best_xi = 0, best_xj = 0;
         best_shifts.clear();
-        const bool outside_opt = (pl.inst_x[i] < opt_lx || pl.inst_x[i] > opt_ux ||
-                                  pl.inst_y[i] < opt_ly || pl.inst_y[i] > opt_uy);
 
         auto evalIAt = [&](Coord nx, Coord ny) -> HPWL {
             HPWL s = 0;
@@ -130,7 +132,7 @@ void runOptimalRegionPass(const Design& design, Die die, Placement& pl,
                 }
             }
 
-            for (int32_t idx_j = std::max(0, pos - 4); idx_j < std::min(rsz, pos + 5); ++idx_j) {
+            for (int32_t idx_j = std::max(0, pos - p_rad); idx_j < std::min(rsz, pos + p_rad + 1); ++idx_j) {
                 const int32_t j = rc[idx_j];
                 if (j == i) continue;
                 const Coord wj = design.cellW(j, die);
@@ -310,7 +312,7 @@ void runRowReinsertPass(const Design& design, Die die, Placement& pl,
     std::vector<ShiftEntry> shifts;
     shifts.reserve(16);
 
-    constexpr int kMaxRipple = 6;
+    constexpr int kMaxRipple = 8;
 
     for (int32_t i : cells) {
         buildExtNetBoxes(design, pl, die, i, ext_boxes);
@@ -344,8 +346,8 @@ void runRowReinsertPass(const Design& design, Die die, Placement& pl,
         const int32_t r_mid = std::clamp(static_cast<int32_t>(std::llround(
                                              static_cast<double>(opt_cy - ridx.start_y) / ridx.row_h)),
                                          0, ridx.R - 1);
-        const int32_t r_begin = std::max(0, r_mid - 2);
-        const int32_t r_end   = std::min(ridx.R - 1, r_mid + 2);
+        const int32_t r_begin = std::max(0, r_mid - 3);
+        const int32_t r_end   = std::min(ridx.R - 1, r_mid + 3);
 
         HPWL best_gain = 0;
         int32_t best_r = -1;

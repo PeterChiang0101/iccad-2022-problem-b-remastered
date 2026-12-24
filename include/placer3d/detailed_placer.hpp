@@ -6,7 +6,7 @@
 namespace placer3d {
 
 struct DetailedPlacerParams {
-    int outer_iters           = 6;
+    int outer_iters           = 8;
     int optimal_region_passes = 3;
     int reinsert_passes       = 2;
     int window_passes         = 2;
