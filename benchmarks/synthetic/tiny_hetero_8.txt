@@ -1,0 +1,83 @@
+NumTechnologies 2
+Tech TA 4
+LibCell MC1 7 9 3
+Pin P1 1 2
+Pin P2 6 7
+Pin P3 4 5
+LibCell MC2 10 9 4
+Pin P1 2 2
+Pin P2 8 7
+Pin P3 5 3
+Pin P4 5 6
+LibCell MC3 13 9 4
+Pin P1 2 4
+Pin P2 6 2
+Pin P3 11 4
+Pin P4 6 7
+LibCell MC4 6 9 2
+Pin P1 1 4
+Pin P2 5 4
+Tech TB 4
+LibCell MC1 10 12 3
+Pin P1 2 3
+Pin P2 8 9
+Pin P3 5 6
+LibCell MC2 14 12 4
+Pin P1 3 2
+Pin P2 11 10
+Pin P3 7 4
+Pin P4 7 8
+LibCell MC3 18 12 4
+Pin P1 2 6
+Pin P2 9 2
+Pin P3 16 6
+Pin P4 9 10
+LibCell MC4 8 12 2
+Pin P1 2 6
+Pin P2 6 6
+DieSize 0 0 24 72
+TopDieMaxUtil 75
+BottomDieMaxUtil 80
+TopDieRows 0 0 24 9 8
+BottomDieRows 0 0 24 12 6
+TopDieTech TA
+BottomDieTech TB
+TerminalSize 2 2
+TerminalSpacing 2
+NumInstances 8
+Inst C1 MC2
+Inst C2 MC3
+Inst C3 MC4
+Inst C4 MC1
+Inst C5 MC2
+Inst C6 MC2
+Inst C7 MC3
+Inst C8 MC4
+NumNets 7
+Net N1 3
+Pin C8/P1
+Pin C1/P2
+Pin C3/P1
+Net N2 4
+Pin C1/P1
+Pin C1/P2
+Pin C2/P1
+Pin C3/P1
+Net N3 2
+Pin C6/P4
+Pin C2/P4
+Net N4 2
+Pin C4/P3
+Pin C1/P3
+Net N5 3
+Pin C7/P1
+Pin C2/P4
+Pin C4/P3
+Net N6 3
+Pin C4/P2
+Pin C5/P1
+Pin C1/P3
+Net N7 3
+Pin C3/P1
+Pin C1/P3
+Pin C4/P1

@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        build_type: [ Release, Debug ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (${{ matrix.build_type }})
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DENABLE_NATIVE_ARCH=OFF
+      - name: Build
+        run: cmake --build build -j4
+      - name: Unit tests
+        run: OMP_NUM_THREADS=2 ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (ASan + UBSan)
+        run: cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DENABLE_NATIVE_ARCH=OFF -DENABLE_SANITIZERS=ON
+      - name: Build
+        run: cmake --build build-asan -j4
+      - name: Unit tests under ASan + UBSan
+        env:
+          OMP_NUM_THREADS: 2
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-asan --output-on-failure
+
+  synthetic-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure portable Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_NATIVE_ARCH=OFF
+      - name: Build
+        run: cmake --build build -j4
+      - name: Run synthetic benchmark regression
+        run: python3 scripts/benchmark.py --synthetic --threads 2 --json-out /tmp/synth_bench.json
+      - name: Check determinism across repeated runs
+        run: |
+          ./build/placer3d benchmarks/synthetic/synth_hetero_200.txt /tmp/det1.out --mode portfolio --threads 2 --seed 42 --quiet
+          ./build/placer3d benchmarks/synthetic/synth_hetero_200.txt /tmp/det2.out --mode portfolio --threads 2 --seed 42 --quiet
+          cmp /tmp/det1.out /tmp/det2.out
