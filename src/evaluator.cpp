@@ -95,6 +95,14 @@ EvalResult evaluate(const Design& design, const Placement& pl) {
         res.error_msg = "Instance placement vector size mismatch";
         return res;
     }
+    if (n_nets > 0 &&
+        (static_cast<int32_t>(pl.net_has_term.size()) != n_nets ||
+         static_cast<int32_t>(pl.term_x.size()) != n_nets ||
+         static_cast<int32_t>(pl.term_y.size()) != n_nets)) {
+        res.legal = false;
+        res.error_msg = "Terminal placement vector size mismatch";
+        return res;
+    }
 
     // 1. Check utilization, die bounds, row alignment, and overlaps per die
     for (int d_idx = 0; d_idx < 2; ++d_idx) {
@@ -243,6 +251,11 @@ EvalResult evaluate(const Design& design, const Placement& pl) {
         }
 
         if (is_cross) {
+            if (pitch_x <= 0 || pitch_y <= 0) {
+                res.legal = false;
+                res.error_msg = "Invalid non-positive terminal pitch for crossing net " + design.net_names[n];
+                return res;
+            }
             ++res.num_terms;
             const Coord tx = pl.term_x[n];
             const Coord ty = pl.term_y[n];

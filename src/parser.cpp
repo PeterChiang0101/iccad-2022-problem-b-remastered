@@ -50,6 +50,24 @@ public:
         return val;
     }
 
+    int32_t nextNonNegInt(const char* ctx) {
+        int32_t val = nextInt(ctx);
+        if (val < 0) {
+            throw std::runtime_error(std::string("Expected non-negative integer for ") + ctx +
+                                     ", got " + std::to_string(val));
+        }
+        return val;
+    }
+
+    int32_t nextPosInt(const char* ctx) {
+        int32_t val = nextInt(ctx);
+        if (val <= 0) {
+            throw std::runtime_error(std::string("Expected positive integer for ") + ctx +
+                                     ", got " + std::to_string(val));
+        }
+        return val;
+    }
+
     void expect(std::string_view expected) {
         std::string_view tok = nextReq(expected.data());
         if (tok != expected) {
@@ -136,7 +154,7 @@ Design parseDesign(const std::string& filename) {
     Design d;
 
     tok.expect("NumTechnologies");
-    const int32_t num_techs = tok.nextInt("num_techs");
+    const int32_t num_techs = tok.nextPosInt("NumTechnologies");
     std::unordered_map<std::string, RawTech> raw_techs;
     raw_techs.reserve(static_cast<size_t>(num_techs) * 2);
 
@@ -144,17 +162,23 @@ Design parseDesign(const std::string& filename) {
         tok.expect("Tech");
         RawTech rt;
         rt.name = std::string(tok.nextReq("techName"));
-        const int32_t lib_cnt = tok.nextInt("libCellCount");
-        rt.cells.reserve(static_cast<size_t>(lib_cnt) * 2);
+        if (raw_techs.find(rt.name) != raw_techs.end()) {
+            throw std::runtime_error("Duplicate technology name: '" + rt.name + "'");
+        }
+        const int32_t lib_cnt = tok.nextNonNegInt("libCellCount");
+        rt.cells.reserve(static_cast<size_t>(lib_cnt) * 2 + 1);
         rt.cell_order.reserve(lib_cnt);
 
         for (int32_t c = 0; c < lib_cnt; ++c) {
             tok.expect("LibCell");
             std::string cname(tok.nextReq("libCellName"));
+            if (rt.cells.find(cname) != rt.cells.end()) {
+                throw std::runtime_error("Duplicate LibCell '" + cname + "' in tech '" + rt.name + "'");
+            }
             RawLibCell lc;
-            lc.w = tok.nextInt("libCellSizeX");
-            lc.h = tok.nextInt("libCellSizeY");
-            const int32_t pcnt = tok.nextInt("pinCount");
+            lc.w = tok.nextPosInt("libCellSizeX");
+            lc.h = tok.nextPosInt("libCellSizeY");
+            const int32_t pcnt = tok.nextNonNegInt("pinCount");
             lc.pins.reserve(pcnt);
             for (int32_t p = 0; p < pcnt; ++p) {
                 tok.expect("Pin");
@@ -175,29 +199,40 @@ Design parseDesign(const std::string& filename) {
     d.die_ly = tok.nextInt("die_ly");
     d.die_ux = tok.nextInt("die_ux");
     d.die_uy = tok.nextInt("die_uy");
+    if (d.die_lx >= d.die_ux || d.die_ly >= d.die_uy) {
+        throw std::runtime_error("Invalid DieSize bounds: lower must be strictly less than upper");
+    }
 
     tok.expect("TopDieMaxUtil");
     d.max_util[dieIdx(Die::Top)] = tok.nextInt("TopDieMaxUtil");
+    if (d.max_util[dieIdx(Die::Top)] < 0 || d.max_util[dieIdx(Die::Top)] > 100) {
+        throw std::runtime_error("TopDieMaxUtil must be in [0, 100], got " +
+                                 std::to_string(d.max_util[dieIdx(Die::Top)]));
+    }
     tok.expect("BottomDieMaxUtil");
     d.max_util[dieIdx(Die::Bottom)] = tok.nextInt("BottomDieMaxUtil");
+    if (d.max_util[dieIdx(Die::Bottom)] < 0 || d.max_util[dieIdx(Die::Bottom)] > 100) {
+        throw std::runtime_error("BottomDieMaxUtil must be in [0, 100], got " +
+                                 std::to_string(d.max_util[dieIdx(Die::Bottom)]));
+    }
 
     tok.expect("TopDieRows");
     {
         auto& r = d.rows[dieIdx(Die::Top)];
         r.start_x    = tok.nextInt("TopDieRows.startX");
         r.start_y    = tok.nextInt("TopDieRows.startY");
-        r.row_length = tok.nextInt("TopDieRows.rowLength");
-        r.row_height = tok.nextInt("TopDieRows.rowHeight");
-        r.repeat_cnt = tok.nextInt("TopDieRows.repeatCount");
+        r.row_length = tok.nextPosInt("TopDieRows.rowLength");
+        r.row_height = tok.nextPosInt("TopDieRows.rowHeight");
+        r.repeat_cnt = tok.nextPosInt("TopDieRows.repeatCount");
     }
     tok.expect("BottomDieRows");
     {
         auto& r = d.rows[dieIdx(Die::Bottom)];
         r.start_x    = tok.nextInt("BottomDieRows.startX");
         r.start_y    = tok.nextInt("BottomDieRows.startY");
-        r.row_length = tok.nextInt("BottomDieRows.rowLength");
-        r.row_height = tok.nextInt("BottomDieRows.rowHeight");
-        r.repeat_cnt = tok.nextInt("BottomDieRows.repeatCount");
+        r.row_length = tok.nextPosInt("BottomDieRows.rowLength");
+        r.row_height = tok.nextPosInt("BottomDieRows.rowHeight");
+        r.repeat_cnt = tok.nextPosInt("BottomDieRows.repeatCount");
     }
 
     tok.expect("TopDieTech");
@@ -206,8 +241,16 @@ Design parseDesign(const std::string& filename) {
     d.tech_name[dieIdx(Die::Bottom)] = std::string(tok.nextReq("BottomDieTech"));
 
     // Canonicalize library cells & pin IDs across both dies
-    const RawTech& bot_rt = raw_techs.at(d.tech_name[dieIdx(Die::Bottom)]);
-    const RawTech& top_rt = raw_techs.at(d.tech_name[dieIdx(Die::Top)]);
+    auto bot_it = raw_techs.find(d.tech_name[dieIdx(Die::Bottom)]);
+    if (bot_it == raw_techs.end()) {
+        throw std::runtime_error("Unknown BottomDieTech: '" + d.tech_name[dieIdx(Die::Bottom)] + "'");
+    }
+    auto top_it = raw_techs.find(d.tech_name[dieIdx(Die::Top)]);
+    if (top_it == raw_techs.end()) {
+        throw std::runtime_error("Unknown TopDieTech: '" + d.tech_name[dieIdx(Die::Top)] + "'");
+    }
+    const RawTech& bot_rt = bot_it->second;
+    const RawTech& top_rt = top_it->second;
 
     const size_t num_libs = bot_rt.cell_order.size();
     d.lib_cell_names = bot_rt.cell_order;
@@ -215,15 +258,25 @@ Design parseDesign(const std::string& filename) {
     d.lib_cells[1].resize(num_libs);
 
     std::unordered_map<std::string, int32_t> lib_name_to_id;
-    lib_name_to_id.reserve(num_libs * 2);
+    lib_name_to_id.reserve(num_libs * 2 + 1);
     std::vector<std::unordered_map<std::string, int32_t>> lib_pin_name_to_id(num_libs);
 
     for (size_t i = 0; i < num_libs; ++i) {
         const std::string& cname = d.lib_cell_names[i];
         lib_name_to_id[cname] = static_cast<int32_t>(i);
 
-        const RawLibCell& blc = bot_rt.cells.at(cname);
-        const RawLibCell& tlc = top_rt.cells.at(cname);
+        auto blc_it = bot_rt.cells.find(cname);
+        if (blc_it == bot_rt.cells.end()) {
+            throw std::runtime_error("Missing LibCell '" + cname + "' in BottomDieTech '" +
+                                     d.tech_name[dieIdx(Die::Bottom)] + "'");
+        }
+        auto tlc_it = top_rt.cells.find(cname);
+        if (tlc_it == top_rt.cells.end()) {
+            throw std::runtime_error("Missing LibCell '" + cname + "' in TopDieTech '" +
+                                     d.tech_name[dieIdx(Die::Top)] + "'");
+        }
+        const RawLibCell& blc = blc_it->second;
+        const RawLibCell& tlc = tlc_it->second;
 
         d.lib_cells[0][i].w = blc.w;
         d.lib_cells[0][i].h = blc.h;
@@ -234,7 +287,7 @@ Design parseDesign(const std::string& filename) {
         d.lib_cells[1][i].pins.resize(blc.pins.size());
 
         auto& pmap = lib_pin_name_to_id[i];
-        pmap.reserve(blc.pins.size() * 2);
+        pmap.reserve(blc.pins.size() * 2 + 1);
         for (size_t p = 0; p < blc.pins.size(); ++p) {
             pmap[blc.pins[p].first] = static_cast<int32_t>(p);
             d.lib_cells[0][i].pins[p] = blc.pins[p].second;
@@ -242,20 +295,20 @@ Design parseDesign(const std::string& filename) {
         for (const auto& [pname, poff] : tlc.pins) {
             auto it = pmap.find(pname);
             if (it == pmap.end()) {
-                throw std::runtime_error("Pin mismatch between techs for cell " + cname + ": " + pname);
+                throw std::runtime_error("Pin mismatch between techs for cell '" + cname + "': '" + pname + "'");
             }
             d.lib_cells[1][i].pins[it->second] = poff;
         }
     }
 
     tok.expect("TerminalSize");
-    d.term_size_x = tok.nextInt("TerminalSize.X");
-    d.term_size_y = tok.nextInt("TerminalSize.Y");
+    d.term_size_x = tok.nextNonNegInt("TerminalSize.X");
+    d.term_size_y = tok.nextNonNegInt("TerminalSize.Y");
     tok.expect("TerminalSpacing");
-    d.term_spacing = tok.nextInt("TerminalSpacing");
+    d.term_spacing = tok.nextNonNegInt("TerminalSpacing");
 
     tok.expect("NumInstances");
-    const int32_t num_insts = tok.nextInt("NumInstances");
+    const int32_t num_insts = tok.nextNonNegInt("NumInstances");
     d.inst_names.resize(num_insts);
     d.inst_lib_id.resize(num_insts);
     for (int k = 0; k < 2; ++k) {
@@ -263,13 +316,20 @@ Design parseDesign(const std::string& filename) {
         d.inst_h[k].resize(num_insts);
         d.inst_area[k].resize(num_insts);
     }
-    d.inst_name_to_id.reserve(static_cast<size_t>(num_insts) * 2);
+    d.inst_name_to_id.reserve(static_cast<size_t>(num_insts) * 2 + 1);
 
     for (int32_t i = 0; i < num_insts; ++i) {
         tok.expect("Inst");
         std::string iname(tok.nextReq("instName"));
         std::string lname(tok.nextReq("libCellName"));
-        int32_t lid = lib_name_to_id.at(lname);
+        if (d.inst_name_to_id.find(iname) != d.inst_name_to_id.end()) {
+            throw std::runtime_error("Duplicate instance name: '" + iname + "'");
+        }
+        auto lit = lib_name_to_id.find(lname);
+        if (lit == lib_name_to_id.end()) {
+            throw std::runtime_error("Unknown LibCell '" + lname + "' for instance '" + iname + "'");
+        }
+        int32_t lid = lit->second;
         d.inst_names[i] = iname;
         d.inst_lib_id[i] = lid;
         for (int k = 0; k < 2; ++k) {
@@ -281,18 +341,21 @@ Design parseDesign(const std::string& filename) {
     }
 
     tok.expect("NumNets");
-    const int32_t num_nets = tok.nextInt("NumNets");
+    const int32_t num_nets = tok.nextNonNegInt("NumNets");
     d.net_names.resize(num_nets);
     d.net_pin_start.resize(num_nets + 1);
     d.net_pins.reserve(static_cast<size_t>(num_nets) * 4);
-    d.net_name_to_id.reserve(static_cast<size_t>(num_nets) * 2);
+    d.net_name_to_id.reserve(static_cast<size_t>(num_nets) * 2 + 1);
 
     for (int32_t n = 0; n < num_nets; ++n) {
         tok.expect("Net");
         std::string nname(tok.nextReq("netName"));
-        const int32_t npins = tok.nextInt("numPins");
+        if (d.net_name_to_id.find(nname) != d.net_name_to_id.end()) {
+            throw std::runtime_error("Duplicate net name: '" + nname + "'");
+        }
+        const int32_t npins = tok.nextNonNegInt("numPins");
         d.net_names[n] = nname;
-        d.net_name_to_id.emplace(std::move(nname), n);
+        d.net_name_to_id.emplace(nname, n);
         d.net_pin_start[n] = static_cast<int32_t>(d.net_pins.size());
 
         for (int32_t p = 0; p < npins; ++p) {
@@ -300,13 +363,22 @@ Design parseDesign(const std::string& filename) {
             std::string_view ref = tok.nextReq("inst/pin");
             size_t slash = ref.find('/');
             if (slash == std::string_view::npos) {
-                throw std::runtime_error("Malformed Pin token: " + std::string(ref));
+                throw std::runtime_error("Malformed Pin token in net '" + nname + "': '" + std::string(ref) + "'");
             }
             std::string iname(ref.substr(0, slash));
             std::string pname(ref.substr(slash + 1));
-            int32_t iid = d.inst_name_to_id.at(iname);
+            auto iit = d.inst_name_to_id.find(iname);
+            if (iit == d.inst_name_to_id.end()) {
+                throw std::runtime_error("Unknown instance '" + iname + "' in net '" + nname + "'");
+            }
+            int32_t iid = iit->second;
             int32_t lid = d.inst_lib_id[iid];
-            int32_t pid = lib_pin_name_to_id[lid].at(pname);
+            auto pit = lib_pin_name_to_id[lid].find(pname);
+            if (pit == lib_pin_name_to_id[lid].end()) {
+                throw std::runtime_error("Unknown pin '" + pname + "' on instance '" + iname +
+                                         "' (LibCell '" + d.lib_cell_names[lid] + "') in net '" + nname + "'");
+            }
+            int32_t pid = pit->second;
             d.net_pins.push_back(NetPin{iid, pid});
         }
     }
@@ -398,39 +470,51 @@ Placement parsePlacement(const Design& design, const std::string& filename) {
     pl.init(design);
 
     tok.expect("TopDiePlacement");
-    int32_t top_cnt = tok.nextInt("TopDiePlacement");
+    int32_t top_cnt = tok.nextNonNegInt("TopDiePlacement");
     for (int32_t k = 0; k < top_cnt; ++k) {
         tok.expect("Inst");
         std::string iname(tok.nextReq("instName"));
         Coord x = tok.nextInt("x");
         Coord y = tok.nextInt("y");
-        int32_t id = design.inst_name_to_id.at(iname);
+        auto it = design.inst_name_to_id.find(iname);
+        if (it == design.inst_name_to_id.end()) {
+            throw std::runtime_error("Unknown instance '" + iname + "' in TopDiePlacement");
+        }
+        int32_t id = it->second;
         pl.inst_die[id] = Die::Top;
         pl.inst_x[id]   = x;
         pl.inst_y[id]   = y;
     }
 
     tok.expect("BottomDiePlacement");
-    int32_t bot_cnt = tok.nextInt("BottomDiePlacement");
+    int32_t bot_cnt = tok.nextNonNegInt("BottomDiePlacement");
     for (int32_t k = 0; k < bot_cnt; ++k) {
         tok.expect("Inst");
         std::string iname(tok.nextReq("instName"));
         Coord x = tok.nextInt("x");
         Coord y = tok.nextInt("y");
-        int32_t id = design.inst_name_to_id.at(iname);
+        auto it = design.inst_name_to_id.find(iname);
+        if (it == design.inst_name_to_id.end()) {
+            throw std::runtime_error("Unknown instance '" + iname + "' in BottomDiePlacement");
+        }
+        int32_t id = it->second;
         pl.inst_die[id] = Die::Bottom;
         pl.inst_x[id]   = x;
         pl.inst_y[id]   = y;
     }
 
     tok.expect("NumTerminals");
-    int32_t term_cnt = tok.nextInt("NumTerminals");
+    int32_t term_cnt = tok.nextNonNegInt("NumTerminals");
     for (int32_t k = 0; k < term_cnt; ++k) {
         tok.expect("Terminal");
         std::string nname(tok.nextReq("netName"));
         Coord tx = tok.nextInt("tx");
         Coord ty = tok.nextInt("ty");
-        int32_t nid = design.net_name_to_id.at(nname);
+        auto it = design.net_name_to_id.find(nname);
+        if (it == design.net_name_to_id.end()) {
+            throw std::runtime_error("Unknown net '" + nname + "' in NumTerminals");
+        }
+        int32_t nid = it->second;
         pl.net_has_term[nid] = 1;
         pl.term_x[nid]       = tx;
         pl.term_y[nid]       = ty;
