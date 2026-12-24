@@ -52,7 +52,6 @@ public:
                          const std::vector<std::complex<double>>& idct_tw,
                          std::vector<std::complex<double>>& buf);
 
-private:
     struct Plan1D {
         int n = 0;
         std::vector<int> bitrev;
@@ -64,6 +63,7 @@ private:
         void build(int len);
     };
 
+private:
     int nx_ = 0;
     int ny_ = 0;
     double width_  = 1.0;
