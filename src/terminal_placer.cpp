@@ -213,8 +213,9 @@ void placeTerminals(const Design& design,
 
     const HPWL init_extra = totalGridExtraCost();
 
-    // Phase 2: Local Swap & Move Refinement on Grid
-    const int32_t rad = params.search_radius;
+    // Phase 2: Local Swap, Move & 2-Step Augmenting-Path Refinement on Grid (with adaptive radius)
+    const int32_t base_rad = params.search_radius;
+    const HPWL high_detour_thresh = 2 * static_cast<HPWL>(std::max<Coord>(1, std::min(pitch_x, pitch_y)));
     for (int pass = 0; pass < params.swap_passes; ++pass) {
         int32_t improved = 0;
         for (int32_t i = 0; i < C; ++i) {
@@ -224,7 +225,13 @@ void placeTerminals(const Design& design,
             const Coord sx_i = slotX(gx_i);
             const Coord sy_i = slotY(gy_i);
             const HPWL cur_c = info.cost(sx_i, sy_i);
-            if (cur_c <= info.minUnconstrainedCost()) continue;
+            const HPWL min_c = info.minUnconstrainedCost();
+            if (cur_c <= min_c) continue;
+
+            // Adaptive search radius for high-detour terminals
+            const int32_t rad = (cur_c - min_c > high_detour_thresh)
+                ? std::min(12, base_rad * 2)
+                : base_rad;
 
             // Search window around optimal center
             const int32_t cx = coordToGx((info.opt_lx + info.opt_ux) / 2);
@@ -236,6 +243,7 @@ void placeTerminals(const Design& design,
 
             HPWL best_gain = 0;
             int32_t best_gx = -1, best_gy = -1;
+            int32_t best_chain_gx = -1, best_chain_gy = -1;
 
             for (int32_t gy = y0; gy <= y1; ++gy) {
                 const Coord sy = slotY(gy);
@@ -251,6 +259,7 @@ void placeTerminals(const Design& design,
                             best_gain = gain;
                             best_gx = gx;
                             best_gy = gy;
+                            best_chain_gx = -1;
                         }
                     } else {
                         const HPWL old_cj = nets[j].cost(sx, sy);
@@ -260,6 +269,31 @@ void placeTerminals(const Design& design,
                             best_gain = gain;
                             best_gx = gx;
                             best_gy = gy;
+                            best_chain_gx = -1;
+                        } else if (cur_c - new_ci > best_gain) {
+                            // 2-step augmenting-path chain: i -> slot(j), j -> nearby empty slot near j's optimal center
+                            const auto& info_j = nets[j];
+                            const int32_t jcx = coordToGx((info_j.opt_lx + info_j.opt_ux) / 2);
+                            const int32_t jcy = coordToGy((info_j.opt_ly + info_j.opt_uy) / 2);
+                            const int32_t jx0 = std::max(0, jcx - 3);
+                            const int32_t jx1 = std::min(gx_cnt - 1, jcx + 3);
+                            const int32_t jy0 = std::max(0, jcy - 3);
+                            const int32_t jy1 = std::min(gy_cnt - 1, jcy + 3);
+                            for (int32_t egy = jy0; egy <= jy1; ++egy) {
+                                const int32_t erow = egy * gx_cnt;
+                                for (int32_t egx = jx0; egx <= jx1; ++egx) {
+                                    if (slot_occ[erow + egx] >= 0) continue;
+                                    const HPWL chain_cj = info_j.cost(slotX(egx), slotY(egy));
+                                    const HPWL chain_gain = (cur_c + old_cj) - (new_ci + chain_cj);
+                                    if (chain_gain > best_gain) {
+                                        best_gain = chain_gain;
+                                        best_gx = gx;
+                                        best_gy = gy;
+                                        best_chain_gx = egx;
+                                        best_chain_gy = egy;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -267,13 +301,24 @@ void placeTerminals(const Design& design,
 
             if (best_gain > 0) {
                 const int32_t j = slot_occ[best_gy * gx_cnt + best_gx];
-                slot_occ[best_gy * gx_cnt + best_gx] = i;
-                slot_occ[gy_i * gx_cnt + gx_i] = j;
-                net_gx[i] = best_gx;
-                net_gy[i] = best_gy;
-                if (j >= 0) {
-                    net_gx[j] = gx_i;
-                    net_gy[j] = gy_i;
+                if (best_chain_gx >= 0 && j >= 0) {
+                    // Chain move: j -> empty(best_chain_gx, best_chain_gy), i -> (best_gx, best_gy), vacate i's old slot
+                    slot_occ[gy_i * gx_cnt + gx_i] = -1;
+                    slot_occ[best_chain_gy * gx_cnt + best_chain_gx] = j;
+                    slot_occ[best_gy * gx_cnt + best_gx] = i;
+                    net_gx[j] = best_chain_gx;
+                    net_gy[j] = best_chain_gy;
+                    net_gx[i] = best_gx;
+                    net_gy[i] = best_gy;
+                } else {
+                    slot_occ[best_gy * gx_cnt + best_gx] = i;
+                    slot_occ[gy_i * gx_cnt + gx_i] = j;
+                    net_gx[i] = best_gx;
+                    net_gy[i] = best_gy;
+                    if (j >= 0) {
+                        net_gx[j] = gx_i;
+                        net_gy[j] = gy_i;
+                    }
                 }
                 ++improved;
             }

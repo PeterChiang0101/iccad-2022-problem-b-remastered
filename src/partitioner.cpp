@@ -36,11 +36,37 @@ inline double minCrossSpan1D(double t_lo, double t_hi, double b_lo, double b_hi,
     return span + gap + std::max(0.0, extra);
 }
 
+struct Extrema2 {
+    double min1 = 0.0, min2 = 0.0;
+    int32_t min1_id = -1;
+    double max1 = 0.0, max2 = 0.0;
+    int32_t max1_id = -1;
+
+    inline void reset() noexcept {
+        min1 = min2 = std::numeric_limits<double>::infinity();
+        max1 = max2 = -std::numeric_limits<double>::infinity();
+        min1_id = max1_id = -1;
+    }
+    inline void add(int32_t inst, double lo, double hi) noexcept {
+        if (lo < min1) { min2 = min1; min1 = lo; min1_id = inst; }
+        else if (lo < min2) { min2 = lo; }
+        if (hi > max1) { max2 = max1; max1 = hi; max1_id = inst; }
+        else if (hi > max2) { max2 = hi; }
+    }
+    inline void exclude(int32_t inst, double& lo, double& hi) const noexcept {
+        lo = (inst == min1_id) ? min2 : min1;
+        hi = (inst == max1_id) ? max2 : max1;
+    }
+};
+
 struct NetBoxCache {
     int32_t top_cnt = 0;
     int32_t bot_cnt = 0;
+    int32_t top_insts = 0;
+    int32_t bot_insts = 0;
     double t_minx = 0, t_maxx = 0, t_miny = 0, t_maxy = 0;
     double b_minx = 0, b_maxx = 0, b_miny = 0, b_maxy = 0;
+    Extrema2 tx, ty, bx, by;
     double hpwl = 0.0;
 };
 
@@ -368,29 +394,87 @@ double refinePartitionGeometryAware(const Design& design,
         }
     }
 
-    // Helper: compute exact net cache entry
+    // Helper: compute exact net cache entry with top-2 distinct-instance extrema for O(1) flips
     auto computeNetBox = [&](int32_t n) -> NetBoxCache {
         NetBoxCache c;
-        constexpr double INF  = std::numeric_limits<double>::infinity();
-        constexpr double NINF = -std::numeric_limits<double>::infinity();
-        c.t_minx = c.t_miny = c.b_minx = c.b_miny = INF;
-        c.t_maxx = c.t_maxy = c.b_maxx = c.b_maxy = NINF;
-        for (int32_t p = design.net_pin_start[n]; p < design.net_pin_start[n + 1]; ++p) {
-            const int32_t inst = design.net_pins[p].inst_id;
-            if (inst_die[inst] == Die::Top) {
-                ++c.top_cnt;
-                c.t_minx = std::min(c.t_minx, px_top[p]);
-                c.t_maxx = std::max(c.t_maxx, px_top[p]);
-                c.t_miny = std::min(c.t_miny, py_top[p]);
-                c.t_maxy = std::max(c.t_maxy, py_top[p]);
-            } else {
-                ++c.bot_cnt;
-                c.b_minx = std::min(c.b_minx, px_bot[p]);
-                c.b_maxx = std::max(c.b_maxx, px_bot[p]);
-                c.b_miny = std::min(c.b_miny, py_bot[p]);
-                c.b_maxy = std::max(c.b_maxy, py_bot[p]);
+        c.tx.reset(); c.ty.reset(); c.bx.reset(); c.by.reset();
+        const int32_t p0 = design.net_pin_start[n];
+        const int32_t p1 = design.net_pin_start[n + 1];
+        const int32_t deg = p1 - p0;
+
+        // Track per-instance min/max to handle duplicate pins on the same instance properly
+        if (deg <= 32) {
+            int32_t seen_id[32];
+            double minx[32], maxx[32], miny[32], maxy[32];
+            uint8_t seen_top[32];
+            int ns = 0;
+            for (int32_t p = p0; p < p1; ++p) {
+                const int32_t inst = design.net_pins[p].inst_id;
+                const bool is_top = (inst_die[inst] == Die::Top);
+                const double px = is_top ? px_top[p] : px_bot[p];
+                const double py = is_top ? py_top[p] : py_bot[p];
+                if (is_top) ++c.top_cnt; else ++c.bot_cnt;
+                int f = -1;
+                for (int k = 0; k < ns; ++k) if (seen_id[k] == inst) { f = k; break; }
+                if (f < 0) {
+                    seen_id[ns] = inst; seen_top[ns] = is_top ? 1 : 0;
+                    minx[ns] = maxx[ns] = px; miny[ns] = maxy[ns] = py;
+                    ++ns;
+                } else {
+                    if (px < minx[f]) minx[f] = px;
+                    if (px > maxx[f]) maxx[f] = px;
+                    if (py < miny[f]) miny[f] = py;
+                    if (py > maxy[f]) maxy[f] = py;
+                }
+            }
+            for (int k = 0; k < ns; ++k) {
+                if (seen_top[k]) {
+                    ++c.top_insts;
+                    c.tx.add(seen_id[k], minx[k], maxx[k]);
+                    c.ty.add(seen_id[k], miny[k], maxy[k]);
+                } else {
+                    ++c.bot_insts;
+                    c.bx.add(seen_id[k], minx[k], maxx[k]);
+                    c.by.add(seen_id[k], miny[k], maxy[k]);
+                }
+            }
+        } else {
+            struct InstAcc { int32_t id; double lx, ux, ly, uy; uint8_t is_top; };
+            std::vector<InstAcc> acc;
+            acc.reserve(deg);
+            for (int32_t p = p0; p < p1; ++p) {
+                const int32_t inst = design.net_pins[p].inst_id;
+                const bool is_top = (inst_die[inst] == Die::Top);
+                const double px = is_top ? px_top[p] : px_bot[p];
+                const double py = is_top ? py_top[p] : py_bot[p];
+                if (is_top) ++c.top_cnt; else ++c.bot_cnt;
+                acc.push_back(InstAcc{inst, px, px, py, py, static_cast<uint8_t>(is_top ? 1 : 0)});
+            }
+            std::sort(acc.begin(), acc.end(), [](const InstAcc& a, const InstAcc& b) { return a.id < b.id; });
+            size_t i = 0;
+            while (i < acc.size()) {
+                const int32_t id = acc[i].id;
+                const uint8_t is_top = acc[i].is_top;
+                double lx = acc[i].lx, ux = acc[i].ux, ly = acc[i].ly, uy = acc[i].uy;
+                ++i;
+                while (i < acc.size() && acc[i].id == id) {
+                    lx = std::min(lx, acc[i].lx); ux = std::max(ux, acc[i].ux);
+                    ly = std::min(ly, acc[i].ly); uy = std::max(uy, acc[i].uy);
+                    ++i;
+                }
+                if (is_top) {
+                    ++c.top_insts;
+                    c.tx.add(id, lx, ux);
+                    c.ty.add(id, ly, uy);
+                } else {
+                    ++c.bot_insts;
+                    c.bx.add(id, lx, ux);
+                    c.by.add(id, ly, uy);
+                }
             }
         }
+        c.t_minx = c.tx.min1; c.t_maxx = c.tx.max1; c.t_miny = c.ty.min1; c.t_maxy = c.ty.max1;
+        c.b_minx = c.bx.min1; c.b_maxx = c.bx.max1; c.b_miny = c.by.min1; c.b_maxy = c.by.max1;
         if (c.top_cnt > 0 && c.bot_cnt > 0) {
             c.hpwl = minCrossSpan1D(c.t_minx, c.t_maxx, c.b_minx, c.b_maxx, tmin_x, tmax_x) +
                      minCrossSpan1D(c.t_miny, c.t_maxy, c.b_miny, c.b_maxy, tmin_y, tmax_y);
@@ -411,70 +495,94 @@ double refinePartitionGeometryAware(const Design& design,
         if (net_cache[n].top_cnt > 0 && net_cache[n].bot_cnt > 0) ++num_cuts;
     }
 
-    // Fast exact net HPWL evaluation when a single instance `flip_i` is hypothetically flipped
-    // (or two instances `flip_i, flip_j` are hypothetically swapped).
+    // Fast exact net HPWL evaluation when a single instance `flip_a` is hypothetically flipped
+    // (uses O(1) top-2 distinct-instance extrema cache!) or two instances `flip_a, flip_b` are swapped.
     auto evalNetIfFlipped = [&](int32_t n, int32_t flip_a, int32_t flip_b, int32_t& out_cross) -> double {
-        const int32_t deg = design.netDegree(n);
         const NetBoxCache& c = net_cache[n];
 
-        // Fast O(1) path for large-degree nets (> 48 pins) when flipped pins are strictly interior
-        if (deg > 48 && flip_b < 0) {
-            bool need_rescan = false;
-            int32_t tc = c.top_cnt, bc = c.bot_cnt;
-            double tmnx = c.t_minx, tmxx = c.t_maxx, tmny = c.t_miny, tmxy = c.t_maxy;
-            double bmnx = c.b_minx, bmxx = c.b_maxx, bmny = c.b_miny, bmxy = c.b_maxy;
-
+        if (flip_b < 0) {
             const Die old_d = inst_die[flip_a];
+            const double wt = design.cellW(flip_a, Die::Top);
+            const double ht = design.cellH(flip_a, Die::Top);
+            const double wb = design.cellW(flip_a, Die::Bottom);
+            const double hb = design.cellH(flip_a, Die::Bottom);
+            const double x0 = state.x[flip_a], y0 = state.y[flip_a];
+
+            constexpr double INF = std::numeric_limits<double>::infinity();
+            double alx = INF, aux = -INF, aly = INF, auy = -INF;
+            int32_t pin_hits = 0;
             for (int32_t ip = design.inst_pin_start[flip_a]; ip < design.inst_pin_start[flip_a + 1]; ++ip) {
                 if (design.inst_pins[ip].net_id != n) continue;
-                const auto ot = design.pinOffset(flip_a, design.inst_pins[ip].pin_id, Die::Top);
-                const auto ob = design.pinOffset(flip_a, design.inst_pins[ip].pin_id, Die::Bottom);
-                const double xt = state.x[flip_a] - 0.5 * design.cellW(flip_a, Die::Top) + ot.dx;
-                const double yt = state.y[flip_a] - 0.5 * design.cellH(flip_a, Die::Top) + ot.dy;
-                const double xb = state.x[flip_a] - 0.5 * design.cellW(flip_a, Die::Bottom) + ob.dx;
-                const double yb = state.y[flip_a] - 0.5 * design.cellH(flip_a, Die::Bottom) + ob.dy;
+                ++pin_hits;
+                const int32_t pid = design.inst_pins[ip].pin_id;
                 if (old_d == Die::Top) {
-                    --tc;
-                    if (tc == 0 || xt <= c.t_minx + 1e-6 || xt >= c.t_maxx - 1e-6 ||
-                        yt <= c.t_miny + 1e-6 || yt >= c.t_maxy - 1e-6) {
-                        need_rescan = true;
-                        break;
-                    }
-                    ++bc;
-                    if (bc == 1) { bmnx = bmxx = xb; bmny = bmxy = yb; }
-                    else {
-                        bmnx = std::min(bmnx, xb); bmxx = std::max(bmxx, xb);
-                        bmny = std::min(bmny, yb); bmxy = std::max(bmxy, yb);
-                    }
+                    const auto ob = design.pinOffset(flip_a, pid, Die::Bottom);
+                    const double px = x0 - 0.5 * wb + ob.dx;
+                    const double py = y0 - 0.5 * hb + ob.dy;
+                    alx = std::min(alx, px);
+                    aux = std::max(aux, px);
+                    aly = std::min(aly, py);
+                    auy = std::max(auy, py);
                 } else {
-                    --bc;
-                    if (bc == 0 || xb <= c.b_minx + 1e-6 || xb >= c.b_maxx - 1e-6 ||
-                        yb <= c.b_miny + 1e-6 || yb >= c.b_maxy - 1e-6) {
-                        need_rescan = true;
-                        break;
-                    }
-                    ++tc;
-                    if (tc == 1) { tmnx = tmxx = xt; tmny = tmxy = yt; }
-                    else {
-                        tmnx = std::min(tmnx, xt); tmxx = std::max(tmxx, xt);
-                        tmny = std::min(tmny, yt); tmxy = std::max(tmxy, yt);
-                    }
+                    const auto ot = design.pinOffset(flip_a, pid, Die::Top);
+                    const double px = x0 - 0.5 * wt + ot.dx;
+                    const double py = y0 - 0.5 * ht + ot.dy;
+                    alx = std::min(alx, px);
+                    aux = std::max(aux, px);
+                    aly = std::min(aly, py);
+                    auy = std::max(auy, py);
                 }
             }
-            if (!need_rescan) {
-                out_cross = (tc > 0 && bc > 0) ? 1 : 0;
-                if (tc > 0 && bc > 0) {
-                    return minCrossSpan1D(tmnx, tmxx, bmnx, bmxx, tmin_x, tmax_x) +
-                           minCrossSpan1D(tmny, tmxy, bmny, bmxy, tmin_y, tmax_y);
-                } else if (tc > 0) {
-                    return (tmxx - tmnx) + (tmxy - tmny);
-                } else {
-                    return (bmxx - bmnx) + (bmxy - bmny);
-                }
+            if (pin_hits == 0) {
+                out_cross = (c.top_cnt > 0 && c.bot_cnt > 0) ? 1 : 0;
+                return c.hpwl;
             }
+
+            int32_t ti = c.top_insts, bi = c.bot_insts;
+            double tmnx = c.tx.min1, tmxx = c.tx.max1, tmny = c.ty.min1, tmxy = c.ty.max1;
+            double bmnx = c.bx.min1, bmxx = c.bx.max1, bmny = c.by.min1, bmxy = c.by.max1;
+
+            if (old_d == Die::Top) {
+                --ti;
+                if (ti > 0) {
+                    c.tx.exclude(flip_a, tmnx, tmxx);
+                    c.ty.exclude(flip_a, tmny, tmxy);
+                }
+                if (bi == 0) {
+                    bmnx = alx; bmxx = aux; bmny = aly; bmxy = auy;
+                } else {
+                    bmnx = std::min(bmnx, alx); bmxx = std::max(bmxx, aux);
+                    bmny = std::min(bmny, aly); bmxy = std::max(bmxy, auy);
+                }
+                ++bi;
+            } else {
+                --bi;
+                if (bi > 0) {
+                    c.bx.exclude(flip_a, bmnx, bmxx);
+                    c.by.exclude(flip_a, bmny, bmxy);
+                }
+                if (ti == 0) {
+                    tmnx = alx; tmxx = aux; tmny = aly; tmxy = auy;
+                } else {
+                    tmnx = std::min(tmnx, alx); tmxx = std::max(tmxx, aux);
+                    tmny = std::min(tmny, aly); tmxy = std::max(tmxy, auy);
+                }
+                ++ti;
+            }
+
+            out_cross = (ti > 0 && bi > 0) ? 1 : 0;
+            if (ti > 0 && bi > 0) {
+                return minCrossSpan1D(tmnx, tmxx, bmnx, bmxx, tmin_x, tmax_x) +
+                       minCrossSpan1D(tmny, tmxy, bmny, bmxy, tmin_y, tmax_y);
+            } else if (ti > 0) {
+                return (tmxx - tmnx) + (tmxy - tmny);
+            } else if (bi > 0) {
+                return (bmxx - bmnx) + (bmxy - bmny);
+            }
+            return 0.0;
         }
 
-        // Exact scan
+        // Exact scan for simultaneous 2-cell swap
         constexpr double INF  = std::numeric_limits<double>::infinity();
         constexpr double NINF = -std::numeric_limits<double>::infinity();
         double tmnx = INF, tmxx = NINF, tmny = INF, tmxy = NINF;
@@ -708,13 +816,51 @@ double refinePartitionGeometryAware(const Design& design,
     };
 
     // Phase 2: Global + Net-Connected + Local-Bin Gain-Ordered 2-Cell Top<->Bottom Swaps
+    // with lazy gain invalidation (only recompute solo_gain for cells sharing affected
+    // nets with deg <= 64 or residing in modified bins).
     std::vector<double> solo_gain(N, 0.0);
+    std::vector<uint8_t> gain_dirty(N, 1);
     std::vector<int32_t> net_order(M);
     std::iota(net_order.begin(), net_order.end(), 0);
+    double cached_cw = -1.0;
+
+    auto ensureGain = [&](int32_t cid, double cw) -> double {
+        if (gain_dirty[cid]) {
+            double dh = 0.0, db = 0.0;
+            int32_t dc = 0;
+            solo_gain[cid] = evalSingleFlip(cid, cw, dh, dc, db);
+            gain_dirty[cid] = 0;
+        }
+        return solo_gain[cid];
+    };
+
+    auto invalidateAfterSwap = [&](int32_t u, int32_t v) {
+        gain_dirty[u] = 1;
+        gain_dirty[v] = 1;
+        auto markInstNeighbors = [&](int32_t cid) {
+            for (int32_t idx = design.inst_net_start[cid]; idx < design.inst_net_start[cid + 1]; ++idx) {
+                const int32_t n = design.inst_nets[idx];
+                if (design.netDegree(n) > 64) continue;  // High-deg nets evaluated via O(1) extrema cache
+                for (int32_t p = design.net_pin_start[n]; p < design.net_pin_start[n + 1]; ++p) {
+                    gain_dirty[design.net_pins[p].inst_id] = 1;
+                }
+            }
+        };
+        markInstNeighbors(u);
+        markInstNeighbors(v);
+        for (int32_t cid : bin_insts[inst_bin[u]]) gain_dirty[cid] = 1;
+        if (inst_bin[v] != inst_bin[u]) {
+            for (int32_t cid : bin_insts[inst_bin[v]]) gain_dirty[cid] = 1;
+        }
+    };
 
     for (int pass = 0; pass < params.swap_passes; ++pass) {
         int32_t swaps = 0;
         const double cw = curCutWeight();
+        if (cw != cached_cw) {
+            std::fill(gain_dirty.begin(), gain_dirty.end(), 1);
+            cached_cw = cw;
+        }
 
         // 2A. Net-Connected 2-Cell Swaps across crossing nets (captures strong shared-net synergy)
         std::shuffle(net_order.begin(), net_order.end(), rng);
@@ -760,6 +906,7 @@ double refinePartitionGeometryAware(const Design& design,
             }
             if (best_u >= 0) {
                 commitPairSwap(best_u, best_v, best_dh, best_dc);
+                invalidateAfterSwap(best_u, best_v);
                 ++swaps;
             }
         }
@@ -768,9 +915,7 @@ double refinePartitionGeometryAware(const Design& design,
         // Eliminates bin-boundary walls while strictly preserving Top/Bottom spatial density alignment!
         std::vector<std::vector<int32_t>> b_tops(n_bins), b_bots(n_bins);
         for (int32_t i = 0; i < N; ++i) {
-            double dh = 0.0, db = 0.0;
-            int32_t dc = 0;
-            solo_gain[i] = evalSingleFlip(i, cw, dh, dc, db);
+            ensureGain(i, cw);
             const int b = inst_bin[i];
             if (inst_die[i] == Die::Top) b_tops[b].push_back(i);
             else b_bots[b].push_back(i);
@@ -845,6 +990,7 @@ double refinePartitionGeometryAware(const Design& design,
 
                 if (best_v >= 0) {
                     commitPairSwap(u, best_v, best_dhpwl, best_dcuts);
+                    invalidateAfterSwap(u, best_v);
                     ++swaps;
                 }
             }
@@ -873,6 +1019,10 @@ double refinePartitionGeometryAware(const Design& design,
 
         for (int bpass = 0; bpass < params.burst_passes; ++bpass) {
             const double cw = curCutWeight();
+            if (cw != cached_cw) {
+                std::fill(gain_dirty.begin(), gain_dirty.end(), 1);
+                cached_cw = cw;
+            }
             int32_t committed_bursts = 0;
 
             // Build per-bin and global compensator pools sorted by solo flip gain
@@ -884,9 +1034,7 @@ double refinePartitionGeometryAware(const Design& design,
             seed_cells.reserve(N / 2 + 16);
 
             for (int32_t i = 0; i < N; ++i) {
-                double dh = 0.0, db = 0.0;
-                int32_t dc = 0;
-                solo_gain[i] = evalSingleFlip(i, cw, dh, dc, db);
+                ensureGain(i, cw);
                 const int b = inst_bin[i];
                 if (inst_die[i] == Die::Top) {
                     b_evict_top[b].push_back(i);
@@ -1119,7 +1267,20 @@ double refinePartitionGeometryAware(const Design& design,
                     evalSingleFlip(cid, cw, dh, dc, db);
                     applySingleFlip(cid, dh, dc);
                 }
-                if (best_step > 0) ++committed_bursts;
+                if (best_step > 0) {
+                    for (const auto& fr : flip_stack) {
+                        gain_dirty[fr.cid] = 1;
+                        for (int32_t idx = design.inst_net_start[fr.cid]; idx < design.inst_net_start[fr.cid + 1]; ++idx) {
+                            const int32_t n = design.inst_nets[idx];
+                            if (design.netDegree(n) > 64) continue;
+                            for (int32_t p = design.net_pin_start[n]; p < design.net_pin_start[n + 1]; ++p) {
+                                gain_dirty[design.net_pins[p].inst_id] = 1;
+                            }
+                        }
+                        for (int32_t cid : bin_insts[inst_bin[fr.cid]]) gain_dirty[cid] = 1;
+                    }
+                    ++committed_bursts;
+                }
             }
             if (committed_bursts == 0) break;
         }

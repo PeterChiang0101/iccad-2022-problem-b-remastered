@@ -6,14 +6,15 @@
 namespace placer3d {
 
 struct DetailedPlacerParams {
-    int outer_iters          = 6;
+    int outer_iters           = 6;
     int optimal_region_passes = 3;
-    int reinsert_passes      = 2;
-    int window_passes        = 2;
-    int ism_passes           = 2;
-    int cross_die_passes     = 3;
-    int max_net_deg_ism      = 64;
-    bool verbose             = true;
+    int reinsert_passes       = 2;
+    int window_passes         = 2;
+    int ism_passes            = 2;
+    int cross_die_passes      = 3;
+    int max_net_deg_ism       = 64;
+    bool selective_policy     = true;
+    bool verbose              = true;
 };
 
 // Stage 6: Iterative 3D Detailed Placement & Co-Optimization:
