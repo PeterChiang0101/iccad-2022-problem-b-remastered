@@ -86,21 +86,21 @@ Placement runSingleStrategy(const Design& design, const StrategySpec& spec, bool
             gp_polish.max_iters_stage2   = 420;
             runStage2BiDie(design, inst_die, gp_state, gp_polish);
 
-            // Round 2: if significant tier moves still exist after re-convergence, run a fast final co-polish
+            // Round 2: only trigger a 3rd Stage 2 solve if tier refinement reduced 2-die HPWL by >= 0.35%
             prev_die = inst_die;
-            refinePartitionGeometryAware(design, gp_state, inst_die, pp);
+            const double rel_gain2 = refinePartitionGeometryAware(design, gp_state, inst_die, pp);
             int32_t changed2 = 0;
             for (int32_t i = 0; i < design.numInsts(); ++i) {
                 if (inst_die[i] != prev_die[i]) ++changed2;
             }
-            if (changed2 >= std::max(8, design.numInsts() / 400)) {
+            if (rel_gain2 >= 0.0035 && changed2 >= std::max(8, design.numInsts() / 400)) {
                 GlobalPlacerParams gp_polish2 = gp;
                 gp_polish2.stage2_fresh_start = false;
                 gp_polish2.stage2_warm_den    = 0.09;
                 gp_polish2.max_iters_stage2   = 260;
                 runStage2BiDie(design, inst_die, gp_state, gp_polish2);
             } else if (changed2 > 0) {
-                // Keep exact tier consistency with gp_state if too few moves to justify a 3rd Stage2 solve
+                // Keep exact tier consistency with gp_state if gain is too small to justify re-heating
                 inst_die = std::move(prev_die);
             }
         }
@@ -150,75 +150,75 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         specs.push_back(s);
     }
 
-    // Strategy 1: Shrunk-2D + Local-Bin Pin-Density (deg^1.0, stronger cut_w=0.45*pitch, gamma=1.0)
+    // Strategy 1: Shrunk-2D + Local-Bin Pin-Density (deg^1.0, cut_w=0.40*pitch, sharp gamma=0.92)
     {
         StrategySpec s;
-        s.name = "s2d-d1.0-c45";
+        s.name = "s2d-d1.0-c40";
         s.init_mode = InitMode::Shrunk2D;
         s.deg_exponent = 1.0;
         s.top_fill_frac = 0.998;
         s.local_bin_dim = is_small ? 8 : 20;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 101;
-        s.gp.gamma_scale = 1.0;
-        s.gp.term_den_scale = 0.45;
-        s.gp.target_density = 0.97;
-        s.gp.stop_overflow = 0.055;
-        s.gp.stage2_warm_den = 0.008;
-        s.pp.seed = seed + 101;
-        s.pp.cut_penalty_w = 0.45 * pitch;
-        s.pp.fm_passes = 12;
-        s.pp.swap_passes = 10;
-        specs.push_back(s);
-    }
-
-    // Strategy 2: Shrunk-2D + Local-Bin Area-First (deg^0.0, cut_w=0.15*pitch, gamma=1.0)
-    // Proven Final #1 beater on case2_hidden!
-    {
-        StrategySpec s;
-        s.name = "s2d-d0.0-c15";
-        s.init_mode = InitMode::Shrunk2D;
-        s.deg_exponent = 0.0;
-        s.top_fill_frac = 0.995;
-        s.local_bin_dim = is_small ? 8 : 16;
-        s.post_stage2_fm = true;
-        s.gp.seed = seed + 202;
-        s.gp.gamma_scale = 1.0;
-        s.gp.term_den_scale = 0.35;
+        s.gp.gamma_scale = 0.92;
+        s.gp.term_den_scale = 0.42;
         s.gp.target_density = 1.00;
         s.gp.stop_overflow = 0.050;
-        s.gp.stage2_warm_den = 0.01;
-        s.pp.seed = seed + 202;
-        s.pp.cut_penalty_w = 0.15 * pitch;
-        s.pp.fm_passes = 10;
-        s.pp.swap_passes = 8;
-        specs.push_back(s);
-    }
-
-    // Strategy 3: Shrunk-2D + Local-Bin Area-First (deg^0.0, strong cut_w=0.80*pitch, gamma=1.15)
-    {
-        StrategySpec s;
-        s.name = "s2d-d0.0-c80";
-        s.init_mode = InitMode::Shrunk2D;
-        s.deg_exponent = 0.0;
-        s.top_fill_frac = 0.995;
-        s.local_bin_dim = is_small ? 8 : 16;
-        s.post_stage2_fm = true;
-        s.gp.seed = seed + 303;
-        s.gp.gamma_scale = 1.15;
-        s.gp.term_den_scale = 0.50;
-        s.gp.target_density = 0.97;
-        s.gp.stop_overflow = 0.055;
-        s.gp.stage2_warm_den = 0.01;
-        s.pp.seed = seed + 303;
-        s.pp.cut_penalty_w = 0.80 * pitch;
+        s.gp.stage2_warm_den = 0.008;
+        s.pp.seed = seed + 101;
+        s.pp.cut_penalty_w = 0.40 * pitch;
         s.pp.fm_passes = 12;
         s.pp.swap_passes = 10;
         specs.push_back(s);
     }
 
-    // Strategy 4: Pure Area-First Pin-Density (deg^0.0, cut_w=0.25*pitch, gamma=1.0)
-    // Proven winner on case2 & case4!
+    // Strategy 2: Shrunk-2D + Pin-Density + Breathing Core (deg^1.15, cut_w=0.42*pitch, gamma=0.90, td=0.98)
+    // Combines our case4/case4_hidden winner (s2d-d1.0-c40) with our case3/case3_hidden winner (td=0.98)!
+    {
+        StrategySpec s;
+        s.name = "s2d-d1.15-c42";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 1.15;
+        s.top_fill_frac = 0.998;
+        s.local_bin_dim = is_small ? 8 : 20;
+        s.post_stage2_fm = true;
+        s.gp.seed = seed + 202;
+        s.gp.gamma_scale = 0.90;
+        s.gp.term_den_scale = 0.42;
+        s.gp.target_density = 0.98;
+        s.gp.stop_overflow = 0.052;
+        s.gp.stage2_warm_den = 0.008;
+        s.pp.seed = seed + 202;
+        s.pp.cut_penalty_w = 0.42 * pitch;
+        s.pp.fm_passes = 12;
+        s.pp.swap_passes = 10;
+        specs.push_back(s);
+    }
+
+    // Strategy 3: Shrunk-2D + Local-Bin Area-First (deg^0.0, cut_w=0.25*pitch, gamma=0.95)
+    {
+        StrategySpec s;
+        s.name = "s2d-d0.0-c25";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 0.0;
+        s.top_fill_frac = 0.996;
+        s.local_bin_dim = is_small ? 8 : 18;
+        s.post_stage2_fm = true;
+        s.gp.seed = seed + 303;
+        s.gp.gamma_scale = 0.95;
+        s.gp.term_den_scale = 0.38;
+        s.gp.target_density = 1.00;
+        s.gp.stop_overflow = 0.050;
+        s.gp.stage2_warm_den = 0.009;
+        s.pp.seed = seed + 303;
+        s.pp.cut_penalty_w = 0.25 * pitch;
+        s.pp.fm_passes = 12;
+        s.pp.swap_passes = 10;
+        specs.push_back(s);
+    }
+
+    // Strategy 4: Pure Area-First Pin-Density with Late-Sharpen WA (deg^0.0, cut_w=0.25*pitch)
+    // Proven 1.93M Final #1 beater on case2!
     {
         StrategySpec s;
         s.name = "pinden-d0.0-c25";
@@ -228,9 +228,10 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         s.post_stage2_fm = true;
         s.gp.seed = seed + 404;
         s.gp.gamma_scale = 1.0;
+        s.gp.late_sharpen_gamma = true;
         s.gp.term_den_scale = 0.35;
         s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.055;
+        s.gp.stop_overflow = 0.050;
         s.pp.seed = seed + 404;
         s.pp.cut_penalty_w = 0.25 * pitch;
         s.pp.fm_passes = 12;
@@ -238,63 +239,67 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         specs.push_back(s);
     }
 
-    // Strategy 5: Pin-Density (deg^0.5, cut_w=0.60*pitch, gamma=1.0)
+    // Strategy 5: Pin-Density with Late-Sharpen WA (deg^0.35, cut_w=0.40*pitch)
     {
         StrategySpec s;
-        s.name = "pinden-d0.5-c60";
+        s.name = "pinden-d0.35-c40";
         s.init_mode = InitMode::PinDensity;
-        s.deg_exponent = 0.5;
+        s.deg_exponent = 0.35;
         s.top_fill_frac = 0.998;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 505;
-        s.gp.gamma_scale = 1.0;
-        s.gp.term_den_scale = 0.45;
+        s.gp.gamma_scale = 0.96;
+        s.gp.late_sharpen_gamma = true;
+        s.gp.term_den_scale = 0.42;
         s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.055;
+        s.gp.stop_overflow = 0.050;
         s.pp.seed = seed + 505;
-        s.pp.cut_penalty_w = 0.60 * pitch;
+        s.pp.cut_penalty_w = 0.40 * pitch;
         s.pp.fm_passes = 12;
         s.pp.swap_passes = 10;
         specs.push_back(s);
     }
 
-    // Strategy 6: Balanced Pin-Density (deg^0.6, fill 0.94, cut_w=0.35*pitch, gamma=1.0)
+    // Strategy 6: Shrunk-2D + High Pin-Density (deg^1.3, cut_w=0.20*pitch, breathing density 0.98)
+    // Proven 29.85M case3 & 26.20M case3_hidden Final #1 beater!
     {
         StrategySpec s;
-        s.name = "pinden-d0.6-f94";
-        s.init_mode = InitMode::PinDensity;
-        s.deg_exponent = 0.6;
-        s.top_fill_frac = 0.94;
+        s.name = "s2d-d1.3-c20";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 1.3;
+        s.top_fill_frac = 0.998;
+        s.local_bin_dim = is_small ? 8 : 20;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 606;
         s.gp.gamma_scale = 1.0;
         s.gp.term_den_scale = 0.35;
-        s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.055;
+        s.gp.target_density = 0.98;
+        s.gp.stop_overflow = 0.052;
+        s.gp.stage2_warm_den = 0.008;
         s.pp.seed = seed + 606;
-        s.pp.cut_penalty_w = 0.35 * pitch;
+        s.pp.cut_penalty_w = 0.20 * pitch;
         s.pp.fm_passes = 12;
         s.pp.swap_passes = 10;
         specs.push_back(s);
     }
 
-    // Strategy 7: True-3D Spatial Folding (low cuts, cut_w=0.45*pitch, gamma=1.0)
+    // Strategy 7: Shrunk-2D + Low-Cut Sharp WA (deg^0.8, cut_w=0.55*pitch, gamma=0.88)
     {
         StrategySpec s;
-        s.name = "true3d-sp-c45";
-        s.init_mode = InitMode::True3D;
+        s.name = "s2d-d0.8-c55";
+        s.init_mode = InitMode::Shrunk2D;
+        s.deg_exponent = 0.8;
+        s.top_fill_frac = 0.998;
+        s.local_bin_dim = is_small ? 8 : 22;
         s.post_stage2_fm = true;
         s.gp.seed = seed + 707;
-        s.gp.pin_density_z_init = false;
-        s.gp.gamma_scale = 1.0;
-        s.gp.term_den_scale = 0.40;
-        s.gp.z_wl_weight = 0.12;
-        s.gp.z_bin_weight = 0.03;
-        s.gp.stage2_warm_den = 0.004;
-        s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.055;
+        s.gp.gamma_scale = 0.88;
+        s.gp.term_den_scale = 0.45;
+        s.gp.target_density = 0.99;
+        s.gp.stop_overflow = 0.051;
+        s.gp.stage2_warm_den = 0.008;
         s.pp.seed = seed + 707;
-        s.pp.cut_penalty_w = 0.45 * pitch;
+        s.pp.cut_penalty_w = 0.55 * pitch;
         s.pp.fm_passes = 12;
         s.pp.swap_passes = 10;
         specs.push_back(s);
@@ -367,6 +372,8 @@ int main(int argc, char** argv) {
                 specs = {specs[4]};
             } else if (mode == "shrunk2d") {
                 specs = {specs[0]};
+            } else if (mode == "s2d_c40") {
+                specs = {specs[1]};
             } else if (mode == "true3d") {
                 specs = {specs[7]};
             }

@@ -303,10 +303,10 @@ std::vector<Die> localBinPinDensityPartition(const Design& design,
     return discretizePartition(design, synth_state, verbose);
 }
 
-void refinePartitionGeometryAware(const Design& design,
-                                  const GlobalPlacementState& state,
-                                  std::vector<Die>& inst_die,
-                                  const PartitionParams& params) {
+double refinePartitionGeometryAware(const Design& design,
+                                    const GlobalPlacementState& state,
+                                    std::vector<Die>& inst_die,
+                                    const PartitionParams& params) {
     const int32_t N = design.numInsts();
     const int32_t M = design.numNets();
     const int32_t P = design.numPins();
@@ -346,7 +346,7 @@ void refinePartitionGeometryAware(const Design& design,
     const double bh = std::max(1.0, box_h / B);
     const double bin_area = bw * bh;
 
-    std::vector<int32_t> inst_bin(N);
+    std::vector<int32_t> inst_bin(N), inst_bx(N), inst_by(N);
     std::vector<double> bin_area_top(n_bins, 0.0), bin_area_bot(n_bins, 0.0);
     std::vector<std::vector<int32_t>> bin_insts(n_bins);
 
@@ -356,6 +356,8 @@ void refinePartitionGeometryAware(const Design& design,
         int by = std::clamp(static_cast<int>((state.y[i] - box_ly) / bh), 0, B - 1);
         int b = by * B + bx;
         inst_bin[i] = b;
+        inst_bx[i] = bx;
+        inst_by[i] = by;
         bin_insts[b].push_back(i);
         if (inst_die[i] == Die::Top) {
             top_area += design.cellArea(i, Die::Top);
@@ -505,12 +507,15 @@ void refinePartitionGeometryAware(const Design& design,
         return 0.0;
     };
 
-    // Penalty weights calibrated to physical wirelength scale
+    // Penalty weights calibrated to physical wirelength scale and active utilization
     const double term_pitch = 0.5 * (design.termPitchX() + design.termPitchY());
     const double base_cut_w = (params.cut_penalty_w >= 0.0) ? params.cut_penalty_w : (0.15 * term_pitch);
     const double avg_cell_w = std::sqrt(static_cast<double>(design.dieArea()) / std::max(1, N));
     const double den_w = (params.local_den_w > 0.0) ? params.local_den_w : (2.0 * avg_cell_w * B);
-    const double bin_cap_ratio = 0.96;
+    const double avg_die_util = std::max(static_cast<double>(top_area), static_cast<double>(bot_area)) /
+                                std::max(1.0, box_w * box_h);
+    const double bin_cap_ratio = std::clamp(avg_die_util + 0.14, 0.80, 0.96);
+    const double init_hpwl = total_hpwl;
 
     auto binOverPenalty = [&](double area) -> double {
         double ratio = area / bin_area;
@@ -759,82 +764,59 @@ void refinePartitionGeometryAware(const Design& design,
             }
         }
 
-        // 2B. Global Gain-Ordered 2-Cell Swaps across the entire chip (breaks bin-boundary & tight-util locks!)
-        std::vector<int32_t> all_tops, all_bots;
-        all_tops.reserve(N);
-        all_bots.reserve(N);
+        // 2B. Spatially-Local 3x3-Bin Gain-Ordered 2-Cell Swaps
+        // Eliminates bin-boundary walls while strictly preserving Top/Bottom spatial density alignment!
+        std::vector<std::vector<int32_t>> b_tops(n_bins), b_bots(n_bins);
         for (int32_t i = 0; i < N; ++i) {
             double dh = 0.0, db = 0.0;
             int32_t dc = 0;
             solo_gain[i] = evalSingleFlip(i, cw, dh, dc, db);
-            if (inst_die[i] == Die::Top) all_tops.push_back(i);
-            else all_bots.push_back(i);
+            const int b = inst_bin[i];
+            if (inst_die[i] == Die::Top) b_tops[b].push_back(i);
+            else b_bots[b].push_back(i);
         }
-        std::sort(all_tops.begin(), all_tops.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
-        std::sort(all_bots.begin(), all_bots.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+        for (int b = 0; b < n_bins; ++b) {
+            std::sort(b_tops[b].begin(), b_tops[b].end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+            std::sort(b_bots[b].begin(), b_bots[b].end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+        }
 
-        size_t first_bi = 0;
-        for (size_t ti = 0; ti < all_tops.size(); ++ti) {
-            const int32_t u = all_tops[ti];
-            if (inst_die[u] != Die::Top) continue;
-            while (first_bi < all_bots.size() && inst_die[all_bots[first_bi]] != Die::Bottom) {
-                ++first_bi;
-            }
-            if (first_bi >= all_bots.size()) break;
-            if (solo_gain[u] + solo_gain[all_bots[first_bi]] > 300.0) break;
+        std::vector<int32_t> bin_ord(n_bins);
+        std::iota(bin_ord.begin(), bin_ord.end(), 0);
+        std::shuffle(bin_ord.begin(), bin_ord.end(), rng);
+        std::vector<int32_t> neigh_bots;
+        neigh_bots.reserve(256);
 
-            const Area atu = design.cellArea(u, Die::Top);
-            const Area abu = design.cellArea(u, Die::Bottom);
+        for (int b : bin_ord) {
+            auto& tops = b_tops[b];
+            if (tops.empty()) continue;
+            const int bx0 = b % B;
+            const int by0 = b / B;
 
-            int32_t best_v = -1, best_dc = 0;
-            double best_delta = -1e-6, best_dh = 0.0;
-            int tried = 0;
-            for (size_t bi = first_bi; bi < all_bots.size() && tried < 20; ++bi) {
-                const int32_t v = all_bots[bi];
-                if (inst_die[v] != Die::Bottom) continue;
-                if (solo_gain[u] + solo_gain[v] > 400.0) break;
-                if (top_area - atu + design.cellArea(v, Die::Top) > max_top) continue;
-                if (bot_area + abu - design.cellArea(v, Die::Bottom) > max_bot) continue;
-                ++tried;
-
-                double dh = 0.0;
-                int32_t dc = 0;
-                const double delta = evalPairSwap(u, v, cw, dh, dc);
-                if (delta < best_delta) {
-                    best_delta = delta;
-                    best_v = v;
-                    best_dh = dh;
-                    best_dc = dc;
+            // Gather top-gain Bottom candidates across the 3x3 neighboring bins around `b`
+            neigh_bots.clear();
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int nby = by0 + dy;
+                if (nby < 0 || nby >= B) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int nbx = bx0 + dx;
+                    if (nbx < 0 || nbx >= B) continue;
+                    const auto& bb = b_bots[nby * B + nbx];
+                    const size_t take = std::min<size_t>(bb.size(), 16);
+                    for (size_t k = 0; k < take; ++k) {
+                        if (inst_die[bb[k]] == Die::Bottom) neigh_bots.push_back(bb[k]);
+                    }
                 }
             }
-            if (best_v >= 0) {
-                commitPairSwap(u, best_v, best_dh, best_dc);
-                ++swaps;
-            }
-        }
+            if (neigh_bots.empty()) continue;
+            std::sort(neigh_bots.begin(), neigh_bots.end(), [&](int32_t a, int32_t c) {
+                return solo_gain[a] < solo_gain[c];
+            });
 
-        // 2C. Local-Bin Gain-Ordered 2-Cell Swaps
-        for (int b = 0; b < n_bins; ++b) {
-            auto& members = bin_insts[b];
-            if (members.size() < 2) continue;
-
-            std::vector<int32_t> tops, bots;
-            for (int32_t i : members) {
-                if (inst_die[i] == Die::Top) tops.push_back(i);
-                else bots.push_back(i);
-            }
-            if (tops.empty() || bots.empty()) continue;
-
-            std::sort(tops.begin(), tops.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
-            std::sort(bots.begin(), bots.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
-
-            const size_t top_limit = std::min(tops.size(), bots.size() * 2 + 16);
-            const int k_try = std::min<int>(16, static_cast<int>(bots.size()));
-
+            const size_t top_limit = std::min<size_t>(tops.size(), neigh_bots.size() + 16);
             for (size_t ti = 0; ti < top_limit; ++ti) {
                 const int32_t u = tops[ti];
                 if (inst_die[u] != Die::Top) continue;
-                if (solo_gain[u] + solo_gain[bots[0]] > 500.0) break;
+                if (solo_gain[u] + solo_gain[neigh_bots[0]] > 400.0) break;
 
                 int32_t best_v = -1, best_dcuts = 0;
                 double best_delta = -1e-6, best_dhpwl = 0.0;
@@ -842,9 +824,10 @@ void refinePartitionGeometryAware(const Design& design,
                 const Area abu = design.cellArea(u, Die::Bottom);
 
                 int tried = 0;
-                for (size_t bi = 0; bi < bots.size() && tried < k_try; ++bi) {
-                    const int32_t v = bots[bi];
+                for (size_t bi = 0; bi < neigh_bots.size() && tried < 20; ++bi) {
+                    const int32_t v = neigh_bots[bi];
                     if (inst_die[v] != Die::Bottom) continue;
+                    if (solo_gain[u] + solo_gain[v] > 450.0) break;
                     if (top_area - atu + design.cellArea(v, Die::Top) > max_top) continue;
                     if (bot_area + abu - design.cellArea(v, Die::Bottom) > max_bot) continue;
                     ++tried;
@@ -892,7 +875,8 @@ void refinePartitionGeometryAware(const Design& design,
             const double cw = curCutWeight();
             int32_t committed_bursts = 0;
 
-            // Build global compensator pools sorted by solo flip gain for tight-utilization eviction
+            // Build per-bin and global compensator pools sorted by solo flip gain
+            std::vector<std::vector<int32_t>> b_evict_top(n_bins), b_evict_bot(n_bins);
             std::vector<int32_t> evict_top, evict_bot;
             evict_top.reserve(N);
             evict_bot.reserve(N);
@@ -903,8 +887,14 @@ void refinePartitionGeometryAware(const Design& design,
                 double dh = 0.0, db = 0.0;
                 int32_t dc = 0;
                 solo_gain[i] = evalSingleFlip(i, cw, dh, dc, db);
-                if (inst_die[i] == Die::Top) evict_top.push_back(i);
-                else evict_bot.push_back(i);
+                const int b = inst_bin[i];
+                if (inst_die[i] == Die::Top) {
+                    b_evict_top[b].push_back(i);
+                    evict_top.push_back(i);
+                } else {
+                    b_evict_bot[b].push_back(i);
+                    evict_bot.push_back(i);
+                }
 
                 bool has_cut_net = false;
                 for (int32_t idx = design.inst_net_start[i]; idx < design.inst_net_start[i + 1]; ++idx) {
@@ -915,6 +905,10 @@ void refinePartitionGeometryAware(const Design& design,
                     }
                 }
                 if (has_cut_net) seed_cells.push_back(i);
+            }
+            for (int b = 0; b < n_bins; ++b) {
+                std::sort(b_evict_top[b].begin(), b_evict_top[b].end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+                std::sort(b_evict_bot[b].begin(), b_evict_bot[b].end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
             }
             std::sort(evict_top.begin(), evict_top.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
             std::sort(evict_bot.begin(), evict_bot.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
@@ -982,45 +976,96 @@ void refinePartitionGeometryAware(const Design& design,
                                 best_dc1 = dc;
                             }
                         } else if (new_d == Die::Top && ntop > max_top) {
-                            // Need to evict a Top cell `c` to Bottom
-                            while (cur_et < evict_top.size() && inst_die[evict_top[cur_et]] != Die::Top) ++cur_et;
+                            // Need to evict a Top cell `c` to Bottom: search 3x3 local bins around `w` first!
+                            const int wbx = inst_bx[w], wby = inst_by[w];
                             int tried = 0;
-                            for (size_t k = cur_et; k < evict_top.size() && tried < 8; ++k) {
-                                const int32_t c = evict_top[k];
-                                if (c == w || inst_die[c] != Die::Top || lock_stamp[c] == burst_id) continue;
-                                if (ntop - design.cellArea(c, Die::Top) > max_top) continue;
-                                if (nbot + design.cellArea(c, Die::Bottom) > max_bot) continue;
-                                ++tried;
-                                double dh_p = 0.0;
-                                int32_t dc_p = 0;
-                                // Note: c is Top, w is Bottom!
-                                const double pair_obj = evalPairSwap(c, w, cw, dh_p, dc_p);
-                                if (pair_obj < best_step_obj) {
-                                    best_step_obj = pair_obj;
-                                    best_w = w;
-                                    best_comp = c;
-                                    best_fi = fi;
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                const int nby = wby + dy;
+                                if (nby < 0 || nby >= B) continue;
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const int nbx = wbx + dx;
+                                    if (nbx < 0 || nbx >= B) continue;
+                                    const auto& pool = b_evict_top[nby * B + nbx];
+                                    int loc_t = 0;
+                                    for (int32_t c : pool) {
+                                        if (loc_t >= 3) break;
+                                        if (c == w || inst_die[c] != Die::Top || lock_stamp[c] == burst_id) continue;
+                                        if (ntop - design.cellArea(c, Die::Top) > max_top) continue;
+                                        if (nbot + design.cellArea(c, Die::Bottom) > max_bot) continue;
+                                        ++loc_t; ++tried;
+                                        double dh_p = 0.0;
+                                        int32_t dc_p = 0;
+                                        const double pair_obj = evalPairSwap(c, w, cw, dh_p, dc_p);
+                                        if (pair_obj < best_step_obj) {
+                                            best_step_obj = pair_obj;
+                                            best_w = w; best_comp = c; best_fi = fi;
+                                        }
+                                    }
+                                }
+                            }
+                            if (tried == 0) {
+                                // Ultra-tight utilization fallback: global pool with spatial distance penalty
+                                while (cur_et < evict_top.size() && inst_die[evict_top[cur_et]] != Die::Top) ++cur_et;
+                                for (size_t k = cur_et; k < evict_top.size() && tried < 6; ++k) {
+                                    const int32_t c = evict_top[k];
+                                    if (c == w || inst_die[c] != Die::Top || lock_stamp[c] == burst_id) continue;
+                                    if (ntop - design.cellArea(c, Die::Top) > max_top) continue;
+                                    if (nbot + design.cellArea(c, Die::Bottom) > max_bot) continue;
+                                    ++tried;
+                                    double dh_p = 0.0;
+                                    int32_t dc_p = 0;
+                                    const double dist_pen = 0.20 * (std::abs(state.x[c] - state.x[w]) + std::abs(state.y[c] - state.y[w]));
+                                    const double pair_obj = evalPairSwap(c, w, cw, dh_p, dc_p) + dist_pen;
+                                    if (pair_obj < best_step_obj) {
+                                        best_step_obj = pair_obj;
+                                        best_w = w; best_comp = c; best_fi = fi;
+                                    }
                                 }
                             }
                         } else if (new_d == Die::Bottom && nbot > max_bot) {
-                            // Need to evict a Bottom cell `c` to Top
-                            while (cur_eb < evict_bot.size() && inst_die[evict_bot[cur_eb]] != Die::Bottom) ++cur_eb;
+                            // Need to evict a Bottom cell `c` to Top: search 3x3 local bins around `w` first!
+                            const int wbx = inst_bx[w], wby = inst_by[w];
                             int tried = 0;
-                            for (size_t k = cur_eb; k < evict_bot.size() && tried < 8; ++k) {
-                                const int32_t c = evict_bot[k];
-                                if (c == w || inst_die[c] != Die::Bottom || lock_stamp[c] == burst_id) continue;
-                                if (ntop + design.cellArea(c, Die::Top) > max_top) continue;
-                                if (nbot - design.cellArea(c, Die::Bottom) > max_bot) continue;
-                                ++tried;
-                                double dh_p = 0.0;
-                                int32_t dc_p = 0;
-                                // Note: w is Top, c is Bottom!
-                                const double pair_obj = evalPairSwap(w, c, cw, dh_p, dc_p);
-                                if (pair_obj < best_step_obj) {
-                                    best_step_obj = pair_obj;
-                                    best_w = w;
-                                    best_comp = c;
-                                    best_fi = fi;
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                const int nby = wby + dy;
+                                if (nby < 0 || nby >= B) continue;
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const int nbx = wbx + dx;
+                                    if (nbx < 0 || nbx >= B) continue;
+                                    const auto& pool = b_evict_bot[nby * B + nbx];
+                                    int loc_t = 0;
+                                    for (int32_t c : pool) {
+                                        if (loc_t >= 3) break;
+                                        if (c == w || inst_die[c] != Die::Bottom || lock_stamp[c] == burst_id) continue;
+                                        if (ntop + design.cellArea(c, Die::Top) > max_top) continue;
+                                        if (nbot - design.cellArea(c, Die::Bottom) > max_bot) continue;
+                                        ++loc_t; ++tried;
+                                        double dh_p = 0.0;
+                                        int32_t dc_p = 0;
+                                        const double pair_obj = evalPairSwap(w, c, cw, dh_p, dc_p);
+                                        if (pair_obj < best_step_obj) {
+                                            best_step_obj = pair_obj;
+                                            best_w = w; best_comp = c; best_fi = fi;
+                                        }
+                                    }
+                                }
+                            }
+                            if (tried == 0) {
+                                while (cur_eb < evict_bot.size() && inst_die[evict_bot[cur_eb]] != Die::Bottom) ++cur_eb;
+                                for (size_t k = cur_eb; k < evict_bot.size() && tried < 6; ++k) {
+                                    const int32_t c = evict_bot[k];
+                                    if (c == w || inst_die[c] != Die::Bottom || lock_stamp[c] == burst_id) continue;
+                                    if (ntop + design.cellArea(c, Die::Top) > max_top) continue;
+                                    if (nbot - design.cellArea(c, Die::Bottom) > max_bot) continue;
+                                    ++tried;
+                                    double dh_p = 0.0;
+                                    int32_t dc_p = 0;
+                                    const double dist_pen = 0.20 * (std::abs(state.x[c] - state.x[w]) + std::abs(state.y[c] - state.y[w]));
+                                    const double pair_obj = evalPairSwap(w, c, cw, dh_p, dc_p) + dist_pen;
+                                    if (pair_obj < best_step_obj) {
+                                        best_step_obj = pair_obj;
+                                        best_w = w; best_comp = c; best_fi = fi;
+                                    }
                                 }
                             }
                         }
@@ -1086,6 +1131,7 @@ void refinePartitionGeometryAware(const Design& design,
                     total_hpwl, num_cuts, max_terms,
                     100.0 * top_area / die_a, 100.0 * bot_area / die_a);
     }
+    return (init_hpwl - total_hpwl) / std::max(1.0, init_hpwl);
 }
 
 }  // namespace placer3d

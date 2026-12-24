@@ -818,7 +818,9 @@ GlobalPlacementState runStage1True3D(const Design& design,
         const double ovf_now = std::max(cur_ovf_top, cur_ovf_bot);
         const double bin_ramp = std::clamp((0.35 - ovf_now) / 0.25, 0.0, 1.0);
         const double z_bin_w = params.z_bin_weight * bin_ramp;
-        const double den_pre_scale = std::max(0.008, 1.5 * gamma_xy);
+        const double den_pre_scale = params.late_sharpen_gamma
+            ? std::max(0.0078, 1.0 * bw)
+            : std::max(0.008, 1.5 * gamma_xy);
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double avg_a = cz[i] * a_top[i] + (1.0 - cz[i]) * a_bot[i];
@@ -866,10 +868,14 @@ GlobalPlacementState runStage1True3D(const Design& design,
     vx = x; vy = y; vz = z;
 
     for (int iter = 1; iter <= params.max_iters_stage1; ++iter) {
-        // Smooth DREAMPlace exponential WA gamma schedule across full overflow range
         const double ovf = std::max(cur_ovf_top, cur_ovf_bot);
-        const double t_ovf = std::clamp((ovf - 0.04) / 0.86, 0.0, 1.0);
-        gamma_xy = gamma_min_xy * std::pow(gamma_max_xy / gamma_min_xy, t_ovf);
+        if (params.late_sharpen_gamma) {
+            const double coef = std::clamp(20.0 * (ovf - 0.10), -1.0, 1.0);
+            gamma_xy = (1.4 * params.gamma_scale * bw) * std::pow(10.0, 0.5 * coef);
+        } else {
+            const double t_ovf = std::clamp((ovf - 0.04) / 0.86, 0.0, 1.0);
+            gamma_xy = gamma_min_xy * std::pow(gamma_max_xy / gamma_min_xy, t_ovf);
+        }
 
         evalGrad(vx, vy, vz, lambda_den, false, gx, gy, gz);
 
@@ -1521,7 +1527,9 @@ void runStage2BiDie(const Design& design,
         }
 
         // 5. Combine + scale-invariant diagonal preconditioning
-        const double den_pre_scale = std::max(0.008, 1.5 * gamma);
+        const double den_pre_scale = params.late_sharpen_gamma
+            ? std::max(0.0078, 1.0 * bw)
+            : std::max(0.008, 1.5 * gamma);
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double lam = (inst_die[i] == Die::Top) ? lam_top : lam_bot;
@@ -1580,8 +1588,13 @@ void runStage2BiDie(const Design& design,
 
     for (int iter = 1; iter <= params.max_iters_stage2; ++iter) {
         const double ovf = std::max(cur_ovf_top, cur_ovf_bot);
-        const double t_ovf = std::clamp((ovf - 0.04) / 0.86, 0.0, 1.0);
-        gamma = gamma_min_s2 * std::pow(gamma_max_s2 / gamma_min_s2, t_ovf);
+        if (params.late_sharpen_gamma) {
+            const double coef = std::clamp(20.0 * (ovf - 0.10), -1.0, 1.0);
+            gamma = (1.2 * params.gamma_scale * bw) * std::pow(10.0, 0.5 * coef);
+        } else {
+            const double t_ovf = std::clamp((ovf - 0.04) / 0.86, 0.0, 1.0);
+            gamma = gamma_min_s2 * std::pow(gamma_max_s2 / gamma_min_s2, t_ovf);
+        }
 
         evalGrad(vx, vy, false, gx, gy);
 
@@ -1647,7 +1660,10 @@ void runStage2BiDie(const Design& design,
                         iter, cur_hpwl, cur_ovf_top, cur_ovf_bot, cur_ovf_term, step_size);
         }
 
-        if (iter >= 35 && cur_ovf_top < params.stop_overflow && cur_ovf_bot < params.stop_overflow) {
+        const double mean_ovf = 0.5 * (cur_ovf_top + cur_ovf_bot);
+        const double max_ovf  = std::max(cur_ovf_top, cur_ovf_bot);
+        if (iter >= 35 && ((max_ovf < params.stop_overflow) ||
+                           (mean_ovf < params.stop_overflow && max_ovf < params.stop_overflow * 1.15))) {
             if (params.verbose) {
                 std::printf("  [Stage2-2D] converged at iter=%d HPWL=%.0f ovf=(top:%.3f bot:%.3f term:%.3f)\n",
                             iter, cur_hpwl, cur_ovf_top, cur_ovf_bot, cur_ovf_term);
@@ -2018,7 +2034,9 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
             lam = params.init_den_ratio * wn / std::max(1e-18, dn);
         }
 
-        const double den_pre_scale = std::max(0.008, 1.5 * gamma);
+        const double den_pre_scale = params.late_sharpen_gamma
+            ? std::max(0.0078, 1.0 * bw)
+            : std::max(0.008, 1.5 * gamma);
 #pragma omp parallel for schedule(static) if (N > 2000)
         for (int32_t i = 0; i < N; ++i) {
             const double pre = 1.0 / std::max(1.0, wl_precond[i] + lam * ca[i] * den_pre_scale);
@@ -2055,8 +2073,13 @@ GlobalPlacementState runStage1Shrunk2D(const Design& design,
     vx = x; vy = y;
 
     for (int iter = 1; iter <= params.max_iters_stage1; ++iter) {
-        const double t_ovf = std::clamp((cur_ovf - 0.04) / 0.86, 0.0, 1.0);
-        gamma = gamma_min_s1 * std::pow(gamma_max_s1 / gamma_min_s1, t_ovf);
+        if (params.late_sharpen_gamma) {
+            const double coef = std::clamp(20.0 * (cur_ovf - 0.10), -1.0, 1.0);
+            gamma = (1.2 * params.gamma_scale * bw) * std::pow(10.0, 0.5 * coef);
+        } else {
+            const double t_ovf = std::clamp((cur_ovf - 0.04) / 0.86, 0.0, 1.0);
+            gamma = gamma_min_s1 * std::pow(gamma_max_s1 / gamma_min_s1, t_ovf);
+        }
 
         evalGrad(vx, vy, false, gx, gy);
 

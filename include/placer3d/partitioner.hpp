@@ -42,11 +42,12 @@ std::vector<Die> localBinPinDensityPartition(const Design& design,
                                              double top_fill_frac = 0.995,
                                              bool verbose = true);
 
-// Refine die assignment using Geometry-Aware FM (1-cell flips + 2-cell local swaps)
+// Refine die assignment using Geometry-Aware FM (1-cell flips + 2-cell local swaps + frontier bursts)
 // directly optimizing exact 2-die HPWL with optimal terminals + local balance + terminal capacity.
-void refinePartitionGeometryAware(const Design& design,
-                                  const GlobalPlacementState& state,
-                                  std::vector<Die>& inst_die,
-                                  const PartitionParams& params);
+// Returns relative 2-die HPWL reduction fraction (e.g. 0.01 = 1% reduction).
+double refinePartitionGeometryAware(const Design& design,
+                                    const GlobalPlacementState& state,
+                                    std::vector<Die>& inst_die,
+                                    const PartitionParams& params);
 
 }  // namespace placer3d

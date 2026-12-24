@@ -1862,7 +1862,7 @@ void runDetailedPlacement(const Design& design,
             std::printf("  [Detailed] outer=%d HPWL=%lld (delta=-%.2f%%)\n",
                         outer + 1, static_cast<long long>(cur_hpwl), gain_pct);
         }
-        if (gain_pct < 0.03) break;
+        if (gain_pct < 0.015) break;
     }
 }
 

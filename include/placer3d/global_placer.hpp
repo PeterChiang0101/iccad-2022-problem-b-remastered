@@ -44,6 +44,7 @@ struct GlobalPlacerParams {
     double term_den_scale  = 0.35;  // Relative weight of terminal electrostatic field
     bool stage2_fresh_start = false; // If true, initialize Stage 2 from center
     bool pin_density_z_init = false; // If true, initialize Stage 1 z using pin-density prior
+    bool late_sharpen_gamma = false; // If true, hold macro WA gamma until ovf < 0.15 before sharpening
     int bin_dim_override   = 0;     // 0 = auto based on numInsts
     uint32_t seed          = 42;
     bool verbose           = true;
