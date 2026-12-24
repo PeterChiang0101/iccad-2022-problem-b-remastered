@@ -10,6 +10,8 @@ namespace placer3d {
 struct PartitionParams {
     int fm_passes          = 12;
     int swap_passes        = 8;
+    int burst_passes       = 2;       // Connected-frontier multi-cell FM burst passes with prefix rollback
+    int burst_depth        = 16;      // Max steps per connected-frontier burst
     int bin_dim            = 16;      // Local spatial density grid for balanced tiering
     double local_den_w     = 0.0;     // Penalty weight on local die density imbalance (auto-calibrated if <= 0)
     double cut_penalty_w   = -1.0;    // Extra penalty per crossing net (< 0 = auto)

@@ -33,8 +33,8 @@ struct GlobalPlacerParams {
     int max_iters_stage2   = 700;
     int polish_iters       = 45;    // Stationary ultra-sharp local polish iterations at end of Stage 2
     double core_density    = 0.0;   // <=0 uses full die with perimeter-ring fillers (circle/oval core!); >0 uses square CoreBox
-    double target_density  = 0.99;  // Pack real cells tightly inside core, ring fillers absorb slack
-    double stop_overflow   = 0.055;
+    double target_density  = 1.00;
+    double stop_overflow   = 0.050;
     double gamma_scale     = 1.0;   // Multiplier on base_gamma (e.g. 0.5=ultra-sharp, 1.0=standard)
     double z_wl_weight     = 0.10;  // Relative weight of z-wirelength in Stage 1
     double z_bin_weight    = 0.02;  // Late binarity push in Stage 1

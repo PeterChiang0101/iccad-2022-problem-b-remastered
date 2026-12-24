@@ -31,15 +31,16 @@ struct AbacusRow {
     std::vector<AbacusCluster> clusters;
 };
 
-inline Coord trialPlaceOnRow(const AbacusRow& row, Coord cw, double x_des,
-                             Coord start_x, Coord end_x) {
-    double cur_e = 1.0;
-    double cur_q = x_des;
+inline Coord trialPlaceOnRow(const AbacusRow& row, Coord cw, double x_des, double weight,
+                             Coord start_x, Coord end_x, double& out_push_cost) {
+    double cur_e = weight;
+    double cur_q = weight * x_des;
     Coord  cur_w = cw;
     Coord  cur_x = static_cast<Coord>(std::llround(cur_q / cur_e));
     if (cur_x < start_x) cur_x = start_x;
     if (cur_x + cur_w > end_x) cur_x = end_x - cur_w;
 
+    out_push_cost = 0.0;
     int idx = static_cast<int>(row.clusters.size()) - 1;
     while (idx >= 0) {
         const auto& prev = row.clusters[idx];
@@ -48,23 +49,25 @@ inline Coord trialPlaceOnRow(const AbacusRow& row, Coord cw, double x_des,
         cur_q = prev.q + (cur_q - cur_e * static_cast<double>(prev.w));
         cur_e = prev.e + cur_e;
         cur_w = prev.w + cur_w;
-        cur_x = static_cast<Coord>(std::llround(cur_q / cur_e));
-        if (cur_x < start_x) cur_x = start_x;
-        if (cur_x + cur_w > end_x) cur_x = end_x - cur_w;
+        Coord next_x = static_cast<Coord>(std::llround(cur_q / cur_e));
+        if (next_x < start_x) next_x = start_x;
+        if (next_x + cur_w > end_x) next_x = end_x - cur_w;
+        out_push_cost += prev.e * std::abs(static_cast<double>(next_x - prev_x));
+        cur_x = next_x;
         --idx;
     }
     return cur_x + cur_w - cw;
 }
 
-void commitPlaceOnRow(AbacusRow& row, int32_t inst_id, Coord cw, double x_des,
+void commitPlaceOnRow(AbacusRow& row, int32_t inst_id, Coord cw, double x_des, double weight,
                       Coord start_x, Coord end_x) {
     const int32_t cidx = static_cast<int32_t>(row.cells.size());
     row.cells.push_back(inst_id);
     row.used_w += cw;
 
     AbacusCluster cur;
-    cur.e = 1.0;
-    cur.q = x_des;
+    cur.e = weight;
+    cur.q = weight * x_des;
     cur.w = cw;
     cur.first_idx = cidx;
     cur.last_idx  = cidx;
@@ -93,7 +96,8 @@ void commitPlaceOnRow(AbacusRow& row, int32_t inst_id, Coord cw, double x_des,
 }
 
 void rebuildRowClusters(AbacusRow& row, const Design& design, Die die,
-                        const std::vector<double>& target_cx) {
+                        const std::vector<double>& target_cx,
+                        const std::vector<double>& weights) {
     std::vector<int32_t> cells = std::move(row.cells);
     std::sort(cells.begin(), cells.end(), [&](int32_t a, int32_t b) {
         double xa = target_cx[a] - 0.5 * design.cellW(a, die);
@@ -108,14 +112,57 @@ void rebuildRowClusters(AbacusRow& row, const Design& design, Die die,
         double x_des = std::clamp(target_cx[id] - 0.5 * cw,
                                   static_cast<double>(row.start_x),
                                   static_cast<double>(row.end_x - cw));
-        commitPlaceOnRow(row, id, cw, x_des, row.start_x, row.end_x);
+        commitPlaceOnRow(row, id, cw, x_des, weights[id], row.start_x, row.end_x);
     }
+}
+
+double evalSingleDieEstHPWL(const Design& design, Die die, const Placement& pl,
+                            const std::vector<double>* cont_tx,
+                            const std::vector<double>* cont_ty) {
+    const int32_t M = design.numNets();
+    double total = 0.0;
+    for (int32_t n = 0; n < M; ++n) {
+        double mnx = std::numeric_limits<double>::infinity();
+        double mxx = -std::numeric_limits<double>::infinity();
+        double mny = std::numeric_limits<double>::infinity();
+        double mxy = -std::numeric_limits<double>::infinity();
+        bool has_die = false, has_other = false;
+        for (int32_t p = design.net_pin_start[n]; p < design.net_pin_start[n + 1]; ++p) {
+            const auto& np = design.net_pins[p];
+            if (pl.inst_die[np.inst_id] == die) {
+                has_die = true;
+                const auto off = design.pinOffset(np.inst_id, np.pin_id, die);
+                const double px = static_cast<double>(pl.inst_x[np.inst_id] + off.dx);
+                const double py = static_cast<double>(pl.inst_y[np.inst_id] + off.dy);
+                if (px < mnx) mnx = px;
+                if (px > mxx) mxx = px;
+                if (py < mny) mny = py;
+                if (py > mxy) mxy = py;
+            } else {
+                has_other = true;
+            }
+        }
+        if (!has_die) continue;
+        if (has_other && cont_tx != nullptr && cont_ty != nullptr &&
+            n < static_cast<int32_t>(cont_tx->size())) {
+            const double tx = (*cont_tx)[n];
+            const double ty = (*cont_ty)[n];
+            if (tx < mnx) mnx = tx;
+            if (tx > mxx) mxx = tx;
+            if (ty < mny) mny = ty;
+            if (ty > mxy) mxy = ty;
+        }
+        total += (mxx - mnx) + (mxy - mny);
+    }
+    return total;
 }
 
 void runAbacusDirection(const Design& design,
                         Die die,
                         const std::vector<double>& target_cx,
                         const std::vector<double>& target_cy,
+                        const std::vector<double>& weights,
+                        double push_weight,
                         Placement& pl,
                         const CoreRegion* core,
                         double& out_avg_disp,
@@ -176,6 +223,7 @@ void runAbacusDirection(const Design& design,
 
     for (int32_t id : die_cells) {
         const Coord cw = design.cellW(id, die);
+        const double w_id = weights[id];
         const double xd = x_des[id];
         const double yd = y_des[id];
 
@@ -188,7 +236,7 @@ void runAbacusDirection(const Design& design,
         // Phase 1: Search inside compact core rows [r_lo, r_hi) with core row capacity
         for (int32_t dist = 0; dist < (r_hi - r_lo); ++dist) {
             if (dist > 0) {
-                const double min_dy = std::max(0.0, static_cast<double>(dist * row_h) - static_cast<double>(row_h));
+                const double min_dy = w_id * std::max(0.0, static_cast<double>(dist * row_h) - static_cast<double>(row_h));
                 if (min_dy >= best_cost) break;
             }
             int32_t cand[2] = {r0 - dist, r0 + dist};
@@ -199,9 +247,10 @@ void runAbacusDirection(const Design& design,
                 const Coord rlen = rows[r].end_x - rows[r].start_x;
                 if (rows[r].used_w + cw > rlen) continue;
                 const double dy = std::abs(static_cast<double>(rows[r].y) - yd);
-                if (dy >= best_cost) continue;
-                const Coord px = trialPlaceOnRow(rows[r], cw, xd, rows[r].start_x, rows[r].end_x);
-                const double cost = std::abs(static_cast<double>(px) - xd) + dy;
+                if (w_id * dy >= best_cost) continue;
+                double push_cost = 0.0;
+                const Coord px = trialPlaceOnRow(rows[r], cw, xd, w_id, rows[r].start_x, rows[r].end_x, push_cost);
+                const double cost = w_id * (std::abs(static_cast<double>(px) - xd) + dy) + push_weight * push_cost;
                 if (cost < best_cost) {
                     best_cost = cost;
                     best_r = r;
@@ -222,11 +271,12 @@ void runAbacusDirection(const Design& design,
                     if (rows[r].start_x != full_start_x || rows[r].end_x != full_end_x) {
                         rows[r].start_x = full_start_x;
                         rows[r].end_x   = full_end_x;
-                        rebuildRowClusters(rows[r], design, die, target_cx);
+                        rebuildRowClusters(rows[r], design, die, target_cx, weights);
                     }
                     const double dy = std::abs(static_cast<double>(rows[r].y) - yd);
-                    const Coord px = trialPlaceOnRow(rows[r], cw, xd, full_start_x, full_end_x);
-                    const double cost = std::abs(static_cast<double>(px) - xd) + dy;
+                    double push_cost = 0.0;
+                    const Coord px = trialPlaceOnRow(rows[r], cw, xd, w_id, full_start_x, full_end_x, push_cost);
+                    const double cost = w_id * (std::abs(static_cast<double>(px) - xd) + dy) + push_weight * push_cost;
                     if (cost < best_cost) {
                         best_cost = cost;
                         best_r = r;
@@ -242,7 +292,7 @@ void runAbacusDirection(const Design& design,
                 if (rows[r].start_x != full_start_x || rows[r].end_x != full_end_x) {
                     rows[r].start_x = full_start_x;
                     rows[r].end_x   = full_end_x;
-                    rebuildRowClusters(rows[r], design, die, target_cx);
+                    rebuildRowClusters(rows[r], design, die, target_cx, weights);
                 }
             }
             int32_t sparse_r = 0;
@@ -261,7 +311,7 @@ void runAbacusDirection(const Design& design,
                             rows[sparse_r].used_w -= mvw;
                             rows[tr].cells.push_back(mv);
                             rows[tr].used_w += mvw;
-                            rebuildRowClusters(rows[tr], design, die, target_cx);
+                            rebuildRowClusters(rows[tr], design, die, target_cx, weights);
                             moved = true;
                             break;
                         }
@@ -272,14 +322,14 @@ void runAbacusDirection(const Design& design,
                     throw std::runtime_error("Abacus legalization failed: no row capacity available");
                 }
             }
-            rebuildRowClusters(rows[sparse_r], design, die, target_cx);
+            rebuildRowClusters(rows[sparse_r], design, die, target_cx, weights);
             best_r = sparse_r;
         }
 
         const double xd_clamped = std::clamp(xd,
                                              static_cast<double>(rows[best_r].start_x),
                                              static_cast<double>(rows[best_r].end_x - cw));
-        commitPlaceOnRow(rows[best_r], id, cw, xd_clamped, rows[best_r].start_x, rows[best_r].end_x);
+        commitPlaceOnRow(rows[best_r], id, cw, xd_clamped, w_id, rows[best_r].start_x, rows[best_r].end_x);
     }
 
     double total_disp = 0.0;
@@ -330,12 +380,10 @@ void legalizeSingleDie(const Design& design,
                        const std::vector<double>& target_cy,
                        Placement& pl,
                        bool verbose,
-                       const CoreRegion* core) {
-    // 1. Standard Left-to-Right Abacus
-    double avg_ltr = 0.0, max_ltr = 0.0;
-    runAbacusDirection(design, die, target_cx, target_cy, pl, core, avg_ltr, max_ltr);
-
-    // 2. Mirrored Right-to-Left Abacus; keep whichever produces lower displacement
+                       const CoreRegion* core,
+                       const std::vector<double>* cont_tx,
+                       const std::vector<double>* cont_ty) {
+    const int32_t N = design.numInsts();
     const int d_idx = dieIdx(die);
     const Coord sx = design.rows[d_idx].start_x;
     const Coord ex = design.rows[d_idx].endX();
@@ -354,35 +402,81 @@ void legalizeSingleDie(const Design& design,
         mir_core_ptr = &mir_core;
     }
 
-    Placement pl_rtl = pl;
-    double avg_rtl = 0.0, max_rtl = 0.0;
-    runAbacusDirection(design, die, mir_cx, target_cy, pl_rtl, mir_core_ptr, avg_rtl, max_rtl);
-    for (int32_t i = 0; i < design.numInsts(); ++i) {
-        if (pl_rtl.inst_die[i] == die) {
-            pl_rtl.inst_x[i] = (sx + ex) - pl_rtl.inst_x[i] - design.cellW(i, die);
+    // Build unweighted (1.0) and pin+width-weighted spring weights
+    std::vector<double> unit_w(N, 1.0);
+    std::vector<double> pw_w(N, 1.0);
+    double sum_w = 0.0;
+    size_t die_cnt = 0;
+    for (int32_t i = 0; i < N; ++i) {
+        if (pl.inst_die[i] == die) {
+            sum_w += design.cellW(i, die);
+            ++die_cnt;
+        }
+    }
+    const double avg_w = sum_w / std::max<size_t>(1, die_cnt);
+    for (int32_t i = 0; i < N; ++i) {
+        if (pl.inst_die[i] != die) continue;
+        const int32_t deg = design.inst_net_start[i + 1] - design.inst_net_start[i];
+        const double w_ratio = design.cellW(i, die) / std::max(1.0, avg_w);
+        pw_w[i] = 1.0 + 0.35 * deg + 0.25 * w_ratio;
+    }
+
+    struct CandSpec {
+        const char* label;
+        bool rtl;
+        bool weighted;
+        double push_w;
+    };
+    const CandSpec cands[4] = {
+        {"LTR",   false, false, 0.0},
+        {"RTL",   true,  false, 0.0},
+        {"W-LTR", false, true,  0.35},
+        {"W-RTL", true,  true,  0.35},
+    };
+
+    double best_hpwl = std::numeric_limits<double>::infinity();
+    double best_avg = 0.0, best_max = 0.0;
+    const char* best_label = "LTR";
+    std::vector<Coord> best_x(N, 0), best_y(N, 0);
+
+    for (const auto& c : cands) {
+        Placement cand_pl = pl;
+        double avg_d = 0.0, max_d = 0.0;
+        const auto& w_vec = c.weighted ? pw_w : unit_w;
+        if (!c.rtl) {
+            runAbacusDirection(design, die, target_cx, target_cy, w_vec, c.push_w,
+                               cand_pl, core, avg_d, max_d);
+        } else {
+            runAbacusDirection(design, die, mir_cx, target_cy, w_vec, c.push_w,
+                               cand_pl, mir_core_ptr, avg_d, max_d);
+            for (int32_t i = 0; i < N; ++i) {
+                if (cand_pl.inst_die[i] == die) {
+                    cand_pl.inst_x[i] = (sx + ex) - cand_pl.inst_x[i] - design.cellW(i, die);
+                }
+            }
+        }
+        const double hpwl = evalSingleDieEstHPWL(design, die, cand_pl, cont_tx, cont_ty);
+        if (hpwl < best_hpwl) {
+            best_hpwl = hpwl;
+            best_avg = avg_d;
+            best_max = max_d;
+            best_label = c.label;
+            best_x = cand_pl.inst_x;
+            best_y = cand_pl.inst_y;
         }
     }
 
-    bool took_rtl = false;
-    if (avg_rtl < avg_ltr) {
-        for (int32_t i = 0; i < design.numInsts(); ++i) {
-            if (pl.inst_die[i] == die) {
-                pl.inst_x[i] = pl_rtl.inst_x[i];
-                pl.inst_y[i] = pl_rtl.inst_y[i];
-            }
+    for (int32_t i = 0; i < N; ++i) {
+        if (pl.inst_die[i] == die) {
+            pl.inst_x[i] = best_x[i];
+            pl.inst_y[i] = best_y[i];
         }
-        took_rtl = true;
     }
 
     if (verbose) {
-        size_t cnt = 0;
-        for (int32_t i = 0; i < design.numInsts(); ++i) if (pl.inst_die[i] == die) ++cnt;
         std::printf("  [Legalize-%s] cells=%zu dir=%s avg_disp=%.1f max_disp=%.1f\n",
                     die == Die::Top ? "Top" : "Bot",
-                    cnt,
-                    took_rtl ? "RTL" : "LTR",
-                    took_rtl ? avg_rtl : avg_ltr,
-                    took_rtl ? max_rtl : max_ltr);
+                    die_cnt, best_label, best_avg, best_max);
     }
 }
 
@@ -391,8 +485,10 @@ void legalizePlacement(const Design& design,
                        Placement& pl,
                        bool verbose) {
     const CoreRegion* cptr = state.core.active ? &state.core : nullptr;
-    legalizeSingleDie(design, Die::Top,    state.x, state.y, pl, verbose, cptr);
-    legalizeSingleDie(design, Die::Bottom, state.x, state.y, pl, verbose, cptr);
+    const auto* tx_ptr = state.tx.empty() ? nullptr : &state.tx;
+    const auto* ty_ptr = state.ty.empty() ? nullptr : &state.ty;
+    legalizeSingleDie(design, Die::Top,    state.x, state.y, pl, verbose, cptr, tx_ptr, ty_ptr);
+    legalizeSingleDie(design, Die::Bottom, state.x, state.y, pl, verbose, cptr, tx_ptr, ty_ptr);
 }
 
 }  // namespace placer3d

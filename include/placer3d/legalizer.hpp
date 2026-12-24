@@ -20,6 +20,8 @@ void legalizeSingleDie(const Design& design,
                        const std::vector<double>& target_cy,
                        Placement& pl,
                        bool verbose = false,
-                       const CoreRegion* core = nullptr);
+                       const CoreRegion* core = nullptr,
+                       const std::vector<double>* cont_tx = nullptr,
+                       const std::vector<double>* cont_ty = nullptr);
 
 }  // namespace placer3d

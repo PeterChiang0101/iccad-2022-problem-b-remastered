@@ -72,13 +72,38 @@ Placement runSingleStrategy(const Design& design, const StrategySpec& spec, bool
     }
 
     if (spec.post_stage2_fm) {
-        // Iterative 3D Co-Optimization: refine partition on converged Stage 2 geometry + warm Bi-Die polish
+        // Iterative 3D Co-Optimization Round 1: refine partition on converged Stage 2 geometry + warm Bi-Die polish
+        std::vector<Die> prev_die = inst_die;
         refinePartitionGeometryAware(design, gp_state, inst_die, pp);
-        GlobalPlacerParams gp_polish = gp;
-        gp_polish.stage2_fresh_start = false;
-        gp_polish.stage2_warm_den    = 0.06;
-        gp_polish.max_iters_stage2   = 420;
-        runStage2BiDie(design, inst_die, gp_state, gp_polish);
+        int32_t changed1 = 0;
+        for (int32_t i = 0; i < design.numInsts(); ++i) {
+            if (inst_die[i] != prev_die[i]) ++changed1;
+        }
+        if (changed1 > 0) {
+            GlobalPlacerParams gp_polish = gp;
+            gp_polish.stage2_fresh_start = false;
+            gp_polish.stage2_warm_den    = 0.06;
+            gp_polish.max_iters_stage2   = 420;
+            runStage2BiDie(design, inst_die, gp_state, gp_polish);
+
+            // Round 2: if significant tier moves still exist after re-convergence, run a fast final co-polish
+            prev_die = inst_die;
+            refinePartitionGeometryAware(design, gp_state, inst_die, pp);
+            int32_t changed2 = 0;
+            for (int32_t i = 0; i < design.numInsts(); ++i) {
+                if (inst_die[i] != prev_die[i]) ++changed2;
+            }
+            if (changed2 >= std::max(8, design.numInsts() / 400)) {
+                GlobalPlacerParams gp_polish2 = gp;
+                gp_polish2.stage2_fresh_start = false;
+                gp_polish2.stage2_warm_den    = 0.09;
+                gp_polish2.max_iters_stage2   = 260;
+                runStage2BiDie(design, inst_die, gp_state, gp_polish2);
+            } else if (changed2 > 0) {
+                // Keep exact tier consistency with gp_state if too few moves to justify a 3rd Stage2 solve
+                inst_die = std::move(prev_die);
+            }
+        }
     }
 
     // Legalize both dies
@@ -116,7 +141,7 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         s.gp.gamma_scale = 1.0;
         s.gp.term_den_scale = 0.35;
         s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.05;
+        s.gp.stop_overflow = 0.050;
         s.gp.stage2_warm_den = 0.008;
         s.pp.seed = seed;
         s.pp.cut_penalty_w = 0.15 * pitch;
@@ -137,8 +162,8 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         s.gp.seed = seed + 101;
         s.gp.gamma_scale = 1.0;
         s.gp.term_den_scale = 0.45;
-        s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.05;
+        s.gp.target_density = 0.97;
+        s.gp.stop_overflow = 0.055;
         s.gp.stage2_warm_den = 0.008;
         s.pp.seed = seed + 101;
         s.pp.cut_penalty_w = 0.45 * pitch;
@@ -161,7 +186,7 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         s.gp.gamma_scale = 1.0;
         s.gp.term_den_scale = 0.35;
         s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.05;
+        s.gp.stop_overflow = 0.050;
         s.gp.stage2_warm_den = 0.01;
         s.pp.seed = seed + 202;
         s.pp.cut_penalty_w = 0.15 * pitch;
@@ -182,8 +207,8 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         s.gp.seed = seed + 303;
         s.gp.gamma_scale = 1.15;
         s.gp.term_den_scale = 0.50;
-        s.gp.target_density = 1.00;
-        s.gp.stop_overflow = 0.05;
+        s.gp.target_density = 0.97;
+        s.gp.stop_overflow = 0.055;
         s.gp.stage2_warm_den = 0.01;
         s.pp.seed = seed + 303;
         s.pp.cut_penalty_w = 0.80 * pitch;
@@ -267,6 +292,7 @@ std::vector<StrategySpec> buildPortfolio(const Design& design, uint32_t seed) {
         s.gp.z_bin_weight = 0.03;
         s.gp.stage2_warm_den = 0.004;
         s.gp.target_density = 1.00;
+        s.gp.stop_overflow = 0.055;
         s.pp.seed = seed + 707;
         s.pp.cut_penalty_w = 0.45 * pitch;
         s.pp.fm_passes = 12;

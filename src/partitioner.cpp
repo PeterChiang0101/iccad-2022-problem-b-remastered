@@ -538,6 +538,58 @@ void refinePartitionGeometryAware(const Design& design,
     std::vector<int32_t> order(N);
     std::iota(order.begin(), order.end(), 0);
 
+    // Helper: exact single-cell flip evaluation (returns full objective delta)
+    auto evalSingleFlip = [&](int32_t i, double cw,
+                              double& out_dhpwl, int32_t& out_dcuts, double& out_dbpen) -> double {
+        const Die new_d = otherDie(inst_die[i]);
+        const Area at = design.cellArea(i, Die::Top);
+        const Area ab = design.cellArea(i, Die::Bottom);
+        const int b = inst_bin[i];
+        const double old_bpen = binOverPenalty(bin_area_top[b]) + binOverPenalty(bin_area_bot[b]);
+        const double new_bt = bin_area_top[b] + ((new_d == Die::Top) ? static_cast<double>(at) : -static_cast<double>(at));
+        const double new_bb = bin_area_bot[b] + ((new_d == Die::Bottom) ? static_cast<double>(ab) : -static_cast<double>(ab));
+        out_dbpen = (binOverPenalty(new_bt) + binOverPenalty(new_bb)) - old_bpen;
+
+        double dh = 0.0;
+        int32_t dc = 0;
+        for (int32_t idx = design.inst_net_start[i]; idx < design.inst_net_start[i + 1]; ++idx) {
+            const int32_t n = design.inst_nets[idx];
+            const int32_t old_cross = (net_cache[n].top_cnt > 0 && net_cache[n].bot_cnt > 0) ? 1 : 0;
+            int32_t new_cross = 0;
+            const double nh = evalNetIfFlipped(n, i, -1, new_cross);
+            dh += (nh - net_cache[n].hpwl);
+            dc += (new_cross - old_cross);
+        }
+        out_dhpwl = dh;
+        out_dcuts = dc;
+        return dh + cw * dc + out_dbpen;
+    };
+
+    auto applySingleFlip = [&](int32_t i, double d_hpwl, int32_t d_cuts) {
+        const Die new_d = otherDie(inst_die[i]);
+        const Area at = design.cellArea(i, Die::Top);
+        const Area ab = design.cellArea(i, Die::Bottom);
+        const int b = inst_bin[i];
+        inst_die[i] = new_d;
+        if (new_d == Die::Top) {
+            top_area += at;
+            bot_area -= ab;
+            bin_area_top[b] += static_cast<double>(at);
+            bin_area_bot[b] -= static_cast<double>(ab);
+        } else {
+            top_area -= at;
+            bot_area += ab;
+            bin_area_top[b] -= static_cast<double>(at);
+            bin_area_bot[b] += static_cast<double>(ab);
+        }
+        total_hpwl += d_hpwl;
+        num_cuts += d_cuts;
+        for (int32_t idx = design.inst_net_start[i]; idx < design.inst_net_start[i + 1]; ++idx) {
+            const int32_t n = design.inst_nets[idx];
+            net_cache[n] = computeNetBox(n);
+        }
+    };
+
     // Phase 1: Single-cell FM / greedy coordinate descent passes
     for (int pass = 0; pass < params.fm_passes; ++pass) {
         std::shuffle(order.begin(), order.end(), rng);
@@ -545,79 +597,223 @@ void refinePartitionGeometryAware(const Design& design,
         const double cw = curCutWeight();
 
         for (int32_t i : order) {
-            const Die old_d = inst_die[i];
-            const Die new_d = otherDie(old_d);
+            const Die new_d = otherDie(inst_die[i]);
             const Area at = design.cellArea(i, Die::Top);
             const Area ab = design.cellArea(i, Die::Bottom);
             const Area next_top = (new_d == Die::Top) ? (top_area + at) : (top_area - at);
             const Area next_bot = (new_d == Die::Bottom) ? (bot_area + ab) : (bot_area - ab);
             if (next_top > max_top || next_bot > max_bot) continue;
 
-            // Local density change
-            const int b = inst_bin[i];
-            const double old_bpen = binOverPenalty(bin_area_top[b]) + binOverPenalty(bin_area_bot[b]);
-            const double new_bt = bin_area_top[b] + ((new_d == Die::Top) ? static_cast<double>(at) : -static_cast<double>(at));
-            const double new_bb = bin_area_bot[b] + ((new_d == Die::Bottom) ? static_cast<double>(ab) : -static_cast<double>(ab));
-            const double new_bpen = binOverPenalty(new_bt) + binOverPenalty(new_bb);
-
-            double d_hpwl = 0.0;
+            double d_hpwl = 0.0, d_bpen = 0.0;
             int32_t d_cuts = 0;
-            for (int32_t idx = design.inst_net_start[i]; idx < design.inst_net_start[i + 1]; ++idx) {
-                const int32_t n = design.inst_nets[idx];
-                const int32_t old_cross = (net_cache[n].top_cnt > 0 && net_cache[n].bot_cnt > 0) ? 1 : 0;
-                int32_t new_cross = 0;
-                const double nh = evalNetIfFlipped(n, i, -1, new_cross);
-                d_hpwl += (nh - net_cache[n].hpwl);
-                d_cuts += (new_cross - old_cross);
-            }
-
-            const double delta = d_hpwl + cw * d_cuts + (new_bpen - old_bpen);
+            const double delta = evalSingleFlip(i, cw, d_hpwl, d_cuts, d_bpen);
             if (delta < -1e-6) {
-                inst_die[i] = new_d;
-                top_area = next_top;
-                bot_area = next_bot;
-                bin_area_top[b] = new_bt;
-                bin_area_bot[b] = new_bb;
-                total_hpwl += d_hpwl;
-                num_cuts += d_cuts;
-                for (int32_t idx = design.inst_net_start[i]; idx < design.inst_net_start[i + 1]; ++idx) {
-                    const int32_t n = design.inst_nets[idx];
-                    net_cache[n] = computeNetBox(n);
-                }
+                applySingleFlip(i, d_hpwl, d_cuts);
                 ++moves;
             }
         }
         if (moves == 0) break;
     }
 
-    // Phase 2: Gain-Ordered Local 2-Cell Top<->Bottom Swaps within the same spatial bin
-    // Sorts Top and Bottom cells by their exact solo flip gain so the most-improving pairs
-    // are matched immediately even on ultra-tight utilization windows (e.g. case3_hidden 0.33%).
     std::vector<int32_t> net_mark(M, 0);
     int32_t mark_stamp = 0;
     std::vector<int32_t> affected_nets;
     affected_nets.reserve(64);
+
+    // Helper: evaluate exact 2-cell swap (Top cell `u`, Bottom cell `v`) including local bin density penalty
+    auto evalPairSwap = [&](int32_t u, int32_t v, double cw,
+                            double& out_dhpwl, int32_t& out_dcuts) -> double {
+        const Area atu = design.cellArea(u, Die::Top);
+        const Area abu = design.cellArea(u, Die::Bottom);
+        const Area atv = design.cellArea(v, Die::Top);
+        const Area abv = design.cellArea(v, Die::Bottom);
+
+        double d_bpen = 0.0;
+        const int bu = inst_bin[u];
+        const int bv = inst_bin[v];
+        if (bu == bv) {
+            const double old_p = binOverPenalty(bin_area_top[bu]) + binOverPenalty(bin_area_bot[bu]);
+            const double nbt = bin_area_top[bu] - static_cast<double>(atu) + static_cast<double>(atv);
+            const double nbb = bin_area_bot[bu] + static_cast<double>(abu) - static_cast<double>(abv);
+            d_bpen = (binOverPenalty(nbt) + binOverPenalty(nbb)) - old_p;
+        } else {
+            const double old_pu = binOverPenalty(bin_area_top[bu]) + binOverPenalty(bin_area_bot[bu]);
+            const double old_pv = binOverPenalty(bin_area_top[bv]) + binOverPenalty(bin_area_bot[bv]);
+            const double nbt_u = bin_area_top[bu] - static_cast<double>(atu);
+            const double nbb_u = bin_area_bot[bu] + static_cast<double>(abu);
+            const double nbt_v = bin_area_top[bv] + static_cast<double>(atv);
+            const double nbb_v = bin_area_bot[bv] - static_cast<double>(abv);
+            d_bpen = (binOverPenalty(nbt_u) + binOverPenalty(nbb_u) - old_pu) +
+                     (binOverPenalty(nbt_v) + binOverPenalty(nbb_v) - old_pv);
+        }
+
+        ++mark_stamp;
+        affected_nets.clear();
+        for (int32_t idx = design.inst_net_start[u]; idx < design.inst_net_start[u + 1]; ++idx) {
+            int32_t n = design.inst_nets[idx];
+            if (net_mark[n] != mark_stamp) { net_mark[n] = mark_stamp; affected_nets.push_back(n); }
+        }
+        for (int32_t idx = design.inst_net_start[v]; idx < design.inst_net_start[v + 1]; ++idx) {
+            int32_t n = design.inst_nets[idx];
+            if (net_mark[n] != mark_stamp) { net_mark[n] = mark_stamp; affected_nets.push_back(n); }
+        }
+
+        double dh = 0.0;
+        int32_t dc = 0;
+        for (int32_t n : affected_nets) {
+            const int32_t old_cross = (net_cache[n].top_cnt > 0 && net_cache[n].bot_cnt > 0) ? 1 : 0;
+            int32_t new_cross = 0;
+            const double nh = evalNetIfFlipped(n, u, v, new_cross);
+            dh += (nh - net_cache[n].hpwl);
+            dc += (new_cross - old_cross);
+        }
+        out_dhpwl = dh;
+        out_dcuts = dc;
+        return dh + cw * dc + d_bpen;
+    };
+
+    auto commitPairSwap = [&](int32_t u, int32_t v, double d_hpwl, int32_t d_cuts) {
+        const Area atu = design.cellArea(u, Die::Top);
+        const Area abu = design.cellArea(u, Die::Bottom);
+        const Area atv = design.cellArea(v, Die::Top);
+        const Area abv = design.cellArea(v, Die::Bottom);
+        const int bu = inst_bin[u];
+        const int bv = inst_bin[v];
+
+        inst_die[u] = Die::Bottom;
+        inst_die[v] = Die::Top;
+        top_area = top_area - atu + atv;
+        bot_area = bot_area + abu - abv;
+        bin_area_top[bu] -= static_cast<double>(atu);
+        bin_area_bot[bu] += static_cast<double>(abu);
+        bin_area_top[bv] += static_cast<double>(atv);
+        bin_area_bot[bv] -= static_cast<double>(abv);
+        total_hpwl += d_hpwl;
+        num_cuts += d_cuts;
+
+        ++mark_stamp;
+        for (int32_t idx = design.inst_net_start[u]; idx < design.inst_net_start[u + 1]; ++idx) {
+            int32_t n = design.inst_nets[idx];
+            if (net_mark[n] != mark_stamp) { net_mark[n] = mark_stamp; net_cache[n] = computeNetBox(n); }
+        }
+        for (int32_t idx = design.inst_net_start[v]; idx < design.inst_net_start[v + 1]; ++idx) {
+            int32_t n = design.inst_nets[idx];
+            if (net_mark[n] != mark_stamp) { net_mark[n] = mark_stamp; net_cache[n] = computeNetBox(n); }
+        }
+    };
+
+    // Phase 2: Global + Net-Connected + Local-Bin Gain-Ordered 2-Cell Top<->Bottom Swaps
     std::vector<double> solo_gain(N, 0.0);
+    std::vector<int32_t> net_order(M);
+    std::iota(net_order.begin(), net_order.end(), 0);
 
     for (int pass = 0; pass < params.swap_passes; ++pass) {
         int32_t swaps = 0;
         const double cw = curCutWeight();
 
-        // Compute exact solo flip delta for all cells once per pass
-        for (int32_t i = 0; i < N; ++i) {
-            double dh = 0.0;
-            int32_t dc = 0;
-            for (int32_t idx = design.inst_net_start[i]; idx < design.inst_net_start[i + 1]; ++idx) {
-                const int32_t n = design.inst_nets[idx];
-                const int32_t old_cross = (net_cache[n].top_cnt > 0 && net_cache[n].bot_cnt > 0) ? 1 : 0;
-                int32_t new_cross = 0;
-                const double nh = evalNetIfFlipped(n, i, -1, new_cross);
-                dh += (nh - net_cache[n].hpwl);
-                dc += (new_cross - old_cross);
+        // 2A. Net-Connected 2-Cell Swaps across crossing nets (captures strong shared-net synergy)
+        std::shuffle(net_order.begin(), net_order.end(), rng);
+        for (int32_t n : net_order) {
+            if (net_cache[n].top_cnt == 0 || net_cache[n].bot_cnt == 0) continue;
+            const int32_t p0 = design.net_pin_start[n];
+            const int32_t p1 = design.net_pin_start[n + 1];
+            if (p1 - p0 > 20) continue;
+
+            int32_t tops_s[20], bots_s[20];
+            int nt = 0, nb = 0;
+            for (int32_t p = p0; p < p1; ++p) {
+                const int32_t cid = design.net_pins[p].inst_id;
+                if (inst_die[cid] == Die::Top) {
+                    bool dup = false;
+                    for (int k = 0; k < nt; ++k) if (tops_s[k] == cid) { dup = true; break; }
+                    if (!dup) tops_s[nt++] = cid;
+                } else {
+                    bool dup = false;
+                    for (int k = 0; k < nb; ++k) if (bots_s[k] == cid) { dup = true; break; }
+                    if (!dup) bots_s[nb++] = cid;
+                }
             }
-            solo_gain[i] = dh + cw * dc;
+            int32_t best_u = -1, best_v = -1, best_dc = 0;
+            double best_delta = -1e-6, best_dh = 0.0;
+            for (int ti = 0; ti < nt; ++ti) {
+                const int32_t u = tops_s[ti];
+                const Area atu = design.cellArea(u, Die::Top);
+                const Area abu = design.cellArea(u, Die::Bottom);
+                for (int bi = 0; bi < nb; ++bi) {
+                    const int32_t v = bots_s[bi];
+                    if (top_area - atu + design.cellArea(v, Die::Top) > max_top) continue;
+                    if (bot_area + abu - design.cellArea(v, Die::Bottom) > max_bot) continue;
+                    double dh = 0.0;
+                    int32_t dc = 0;
+                    const double delta = evalPairSwap(u, v, cw, dh, dc);
+                    if (delta < best_delta) {
+                        best_delta = delta;
+                        best_u = u; best_v = v;
+                        best_dh = dh; best_dc = dc;
+                    }
+                }
+            }
+            if (best_u >= 0) {
+                commitPairSwap(best_u, best_v, best_dh, best_dc);
+                ++swaps;
+            }
         }
 
+        // 2B. Global Gain-Ordered 2-Cell Swaps across the entire chip (breaks bin-boundary & tight-util locks!)
+        std::vector<int32_t> all_tops, all_bots;
+        all_tops.reserve(N);
+        all_bots.reserve(N);
+        for (int32_t i = 0; i < N; ++i) {
+            double dh = 0.0, db = 0.0;
+            int32_t dc = 0;
+            solo_gain[i] = evalSingleFlip(i, cw, dh, dc, db);
+            if (inst_die[i] == Die::Top) all_tops.push_back(i);
+            else all_bots.push_back(i);
+        }
+        std::sort(all_tops.begin(), all_tops.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+        std::sort(all_bots.begin(), all_bots.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+
+        size_t first_bi = 0;
+        for (size_t ti = 0; ti < all_tops.size(); ++ti) {
+            const int32_t u = all_tops[ti];
+            if (inst_die[u] != Die::Top) continue;
+            while (first_bi < all_bots.size() && inst_die[all_bots[first_bi]] != Die::Bottom) {
+                ++first_bi;
+            }
+            if (first_bi >= all_bots.size()) break;
+            if (solo_gain[u] + solo_gain[all_bots[first_bi]] > 300.0) break;
+
+            const Area atu = design.cellArea(u, Die::Top);
+            const Area abu = design.cellArea(u, Die::Bottom);
+
+            int32_t best_v = -1, best_dc = 0;
+            double best_delta = -1e-6, best_dh = 0.0;
+            int tried = 0;
+            for (size_t bi = first_bi; bi < all_bots.size() && tried < 20; ++bi) {
+                const int32_t v = all_bots[bi];
+                if (inst_die[v] != Die::Bottom) continue;
+                if (solo_gain[u] + solo_gain[v] > 400.0) break;
+                if (top_area - atu + design.cellArea(v, Die::Top) > max_top) continue;
+                if (bot_area + abu - design.cellArea(v, Die::Bottom) > max_bot) continue;
+                ++tried;
+
+                double dh = 0.0;
+                int32_t dc = 0;
+                const double delta = evalPairSwap(u, v, cw, dh, dc);
+                if (delta < best_delta) {
+                    best_delta = delta;
+                    best_v = v;
+                    best_dh = dh;
+                    best_dc = dc;
+                }
+            }
+            if (best_v >= 0) {
+                commitPairSwap(u, best_v, best_dh, best_dc);
+                ++swaps;
+            }
+        }
+
+        // 2C. Local-Bin Gain-Ordered 2-Cell Swaps
         for (int b = 0; b < n_bins; ++b) {
             auto& members = bin_insts[b];
             if (members.size() < 2) continue;
@@ -629,24 +825,19 @@ void refinePartitionGeometryAware(const Design& design,
             }
             if (tops.empty() || bots.empty()) continue;
 
-            // Sort ascending (most negative = biggest improvement!)
             std::sort(tops.begin(), tops.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
             std::sort(bots.begin(), bots.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
 
             const size_t top_limit = std::min(tops.size(), bots.size() * 2 + 16);
-            const int k_try = std::min<int>(12, static_cast<int>(bots.size()));
+            const int k_try = std::min<int>(16, static_cast<int>(bots.size()));
 
             for (size_t ti = 0; ti < top_limit; ++ti) {
                 const int32_t u = tops[ti];
                 if (inst_die[u] != Die::Top) continue;
-                // Early skip if even the best bottom partner cannot make combined solo gain negative
                 if (solo_gain[u] + solo_gain[bots[0]] > 500.0) break;
 
-                int32_t best_v = -1;
-                double best_delta = -1e-6;
-                double best_dhpwl = 0.0;
-                int32_t best_dcuts = 0;
-
+                int32_t best_v = -1, best_dcuts = 0;
+                double best_delta = -1e-6, best_dhpwl = 0.0;
                 const Area atu = design.cellArea(u, Die::Top);
                 const Area abu = design.cellArea(u, Die::Bottom);
 
@@ -654,83 +845,239 @@ void refinePartitionGeometryAware(const Design& design,
                 for (size_t bi = 0; bi < bots.size() && tried < k_try; ++bi) {
                     const int32_t v = bots[bi];
                     if (inst_die[v] != Die::Bottom) continue;
-
-                    const Area atv = design.cellArea(v, Die::Top);
-                    const Area abv = design.cellArea(v, Die::Bottom);
-                    const Area next_top = top_area - atu + atv;
-                    const Area next_bot = bot_area + abu - abv;
-                    if (next_top > max_top || next_bot > max_bot) continue;
+                    if (top_area - atu + design.cellArea(v, Die::Top) > max_top) continue;
+                    if (bot_area + abu - design.cellArea(v, Die::Bottom) > max_bot) continue;
                     ++tried;
 
-                    ++mark_stamp;
-                    affected_nets.clear();
-                    for (int32_t idx = design.inst_net_start[u]; idx < design.inst_net_start[u + 1]; ++idx) {
-                        int32_t n = design.inst_nets[idx];
-                        if (net_mark[n] != mark_stamp) {
-                            net_mark[n] = mark_stamp;
-                            affected_nets.push_back(n);
-                        }
-                    }
-                    for (int32_t idx = design.inst_net_start[v]; idx < design.inst_net_start[v + 1]; ++idx) {
-                        int32_t n = design.inst_nets[idx];
-                        if (net_mark[n] != mark_stamp) {
-                            net_mark[n] = mark_stamp;
-                            affected_nets.push_back(n);
-                        }
-                    }
-
-                    double d_hpwl = 0.0;
-                    int32_t d_cuts = 0;
-                    for (int32_t n : affected_nets) {
-                        const int32_t old_cross = (net_cache[n].top_cnt > 0 && net_cache[n].bot_cnt > 0) ? 1 : 0;
-                        int32_t new_cross = 0;
-                        const double nh = evalNetIfFlipped(n, u, v, new_cross);
-                        d_hpwl += (nh - net_cache[n].hpwl);
-                        d_cuts += (new_cross - old_cross);
-                    }
-
-                    const double delta = d_hpwl + cw * d_cuts;
+                    double dh = 0.0;
+                    int32_t dc = 0;
+                    const double delta = evalPairSwap(u, v, cw, dh, dc);
                     if (delta < best_delta) {
                         best_delta = delta;
                         best_v = v;
-                        best_dhpwl = d_hpwl;
-                        best_dcuts = d_cuts;
+                        best_dhpwl = dh;
+                        best_dcuts = dc;
                     }
                 }
 
                 if (best_v >= 0) {
-                    const int32_t v = best_v;
-                    const Area atv = design.cellArea(v, Die::Top);
-                    const Area abv = design.cellArea(v, Die::Bottom);
-                    inst_die[u] = Die::Bottom;
-                    inst_die[v] = Die::Top;
-                    top_area = top_area - atu + atv;
-                    bot_area = bot_area + abu - abv;
-                    bin_area_top[b] += static_cast<double>(atv - atu);
-                    bin_area_bot[b] += static_cast<double>(abu - abv);
-                    total_hpwl += best_dhpwl;
-                    num_cuts += best_dcuts;
-
-                    ++mark_stamp;
-                    for (int32_t idx = design.inst_net_start[u]; idx < design.inst_net_start[u + 1]; ++idx) {
-                        int32_t n = design.inst_nets[idx];
-                        if (net_mark[n] != mark_stamp) {
-                            net_mark[n] = mark_stamp;
-                            net_cache[n] = computeNetBox(n);
-                        }
-                    }
-                    for (int32_t idx = design.inst_net_start[v]; idx < design.inst_net_start[v + 1]; ++idx) {
-                        int32_t n = design.inst_nets[idx];
-                        if (net_mark[n] != mark_stamp) {
-                            net_mark[n] = mark_stamp;
-                            net_cache[n] = computeNetBox(n);
-                        }
-                    }
+                    commitPairSwap(u, best_v, best_dhpwl, best_dcuts);
                     ++swaps;
                 }
             }
         }
         if (swaps == 0) break;
+    }
+
+    // Phase 3: Connected-Frontier Multi-Cell FM Bursts with Exact Prefix-Sum Rollback
+    // Allows moving tightly coupled 3..16 cell clusters across dies via temporary uphill moves,
+    // pairing with area-compensating cells whenever TopDie or BottomDie is at max utilization.
+    if (params.burst_passes > 0 && params.burst_depth >= 2) {
+        std::vector<int32_t> lock_stamp(N, 0);
+        std::vector<int32_t> front_stamp(N, 0);
+        int32_t burst_id = 0;
+        std::vector<int32_t> frontier;
+        frontier.reserve(128);
+
+        struct FlipRecord {
+            int32_t cid;
+            double d_hpwl;
+            int32_t d_cuts;
+        };
+        std::vector<FlipRecord> flip_stack;
+        flip_stack.reserve(static_cast<size_t>(params.burst_depth) * 2);
+        std::vector<size_t> step_end(params.burst_depth + 1, 0);
+
+        for (int bpass = 0; bpass < params.burst_passes; ++bpass) {
+            const double cw = curCutWeight();
+            int32_t committed_bursts = 0;
+
+            // Build global compensator pools sorted by solo flip gain for tight-utilization eviction
+            std::vector<int32_t> evict_top, evict_bot;
+            evict_top.reserve(N);
+            evict_bot.reserve(N);
+            std::vector<int32_t> seed_cells;
+            seed_cells.reserve(N / 2 + 16);
+
+            for (int32_t i = 0; i < N; ++i) {
+                double dh = 0.0, db = 0.0;
+                int32_t dc = 0;
+                solo_gain[i] = evalSingleFlip(i, cw, dh, dc, db);
+                if (inst_die[i] == Die::Top) evict_top.push_back(i);
+                else evict_bot.push_back(i);
+
+                bool has_cut_net = false;
+                for (int32_t idx = design.inst_net_start[i]; idx < design.inst_net_start[i + 1]; ++idx) {
+                    const int32_t n = design.inst_nets[idx];
+                    if (net_cache[n].top_cnt > 0 && net_cache[n].bot_cnt > 0 && design.netDegree(n) <= 24) {
+                        has_cut_net = true;
+                        break;
+                    }
+                }
+                if (has_cut_net) seed_cells.push_back(i);
+            }
+            std::sort(evict_top.begin(), evict_top.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+            std::sort(evict_bot.begin(), evict_bot.end(), [&](int32_t a, int32_t c) { return solo_gain[a] < solo_gain[c]; });
+            std::shuffle(seed_cells.begin(), seed_cells.end(), rng);
+
+            size_t cur_et = 0, cur_eb = 0;
+            const size_t max_seeds = std::min<size_t>(seed_cells.size(), 4500);
+
+            auto addNeighborsToFrontier = [&](int32_t cid, int32_t bid) {
+                for (int32_t idx = design.inst_net_start[cid]; idx < design.inst_net_start[cid + 1]; ++idx) {
+                    const int32_t n = design.inst_nets[idx];
+                    if (design.netDegree(n) > 20) continue;
+                    for (int32_t p = design.net_pin_start[n]; p < design.net_pin_start[n + 1]; ++p) {
+                        const int32_t nb = design.net_pins[p].inst_id;
+                        if (lock_stamp[nb] != bid && front_stamp[nb] != bid && frontier.size() < 96) {
+                            front_stamp[nb] = bid;
+                            frontier.push_back(nb);
+                        }
+                    }
+                }
+            };
+
+            for (size_t si = 0; si < max_seeds; ++si) {
+                const int32_t seed_c = seed_cells[si];
+                ++burst_id;
+                frontier.clear();
+                flip_stack.clear();
+                step_end[0] = 0;
+
+                front_stamp[seed_c] = burst_id;
+                frontier.push_back(seed_c);
+
+                double cum_obj = 0.0;
+                double best_cum_obj = -1e-5;
+                int best_step = 0;
+
+                for (int step = 1; step <= params.burst_depth; ++step) {
+                    int32_t best_w = -1, best_comp = -1;
+                    int32_t best_fi = -1;
+                    double best_step_obj = std::numeric_limits<double>::infinity();
+                    double best_dh1 = 0.0;
+                    int32_t best_dc1 = 0;
+
+                    for (int32_t fi = 0; fi < static_cast<int32_t>(frontier.size()); ++fi) {
+                        const int32_t w = frontier[fi];
+                        if (lock_stamp[w] == burst_id) continue;
+
+                        const Die new_d = otherDie(inst_die[w]);
+                        const Area atw = design.cellArea(w, Die::Top);
+                        const Area abw = design.cellArea(w, Die::Bottom);
+                        const Area ntop = (new_d == Die::Top) ? (top_area + atw) : (top_area - atw);
+                        const Area nbot = (new_d == Die::Bottom) ? (bot_area + abw) : (bot_area - abw);
+
+                        double dh = 0.0, db = 0.0;
+                        int32_t dc = 0;
+                        const double w_obj = evalSingleFlip(w, cw, dh, dc, db);
+
+                        if (ntop <= max_top && nbot <= max_bot) {
+                            if (w_obj < best_step_obj) {
+                                best_step_obj = w_obj;
+                                best_w = w;
+                                best_comp = -1;
+                                best_fi = fi;
+                                best_dh1 = dh;
+                                best_dc1 = dc;
+                            }
+                        } else if (new_d == Die::Top && ntop > max_top) {
+                            // Need to evict a Top cell `c` to Bottom
+                            while (cur_et < evict_top.size() && inst_die[evict_top[cur_et]] != Die::Top) ++cur_et;
+                            int tried = 0;
+                            for (size_t k = cur_et; k < evict_top.size() && tried < 8; ++k) {
+                                const int32_t c = evict_top[k];
+                                if (c == w || inst_die[c] != Die::Top || lock_stamp[c] == burst_id) continue;
+                                if (ntop - design.cellArea(c, Die::Top) > max_top) continue;
+                                if (nbot + design.cellArea(c, Die::Bottom) > max_bot) continue;
+                                ++tried;
+                                double dh_p = 0.0;
+                                int32_t dc_p = 0;
+                                // Note: c is Top, w is Bottom!
+                                const double pair_obj = evalPairSwap(c, w, cw, dh_p, dc_p);
+                                if (pair_obj < best_step_obj) {
+                                    best_step_obj = pair_obj;
+                                    best_w = w;
+                                    best_comp = c;
+                                    best_fi = fi;
+                                }
+                            }
+                        } else if (new_d == Die::Bottom && nbot > max_bot) {
+                            // Need to evict a Bottom cell `c` to Top
+                            while (cur_eb < evict_bot.size() && inst_die[evict_bot[cur_eb]] != Die::Bottom) ++cur_eb;
+                            int tried = 0;
+                            for (size_t k = cur_eb; k < evict_bot.size() && tried < 8; ++k) {
+                                const int32_t c = evict_bot[k];
+                                if (c == w || inst_die[c] != Die::Bottom || lock_stamp[c] == burst_id) continue;
+                                if (ntop + design.cellArea(c, Die::Top) > max_top) continue;
+                                if (nbot - design.cellArea(c, Die::Bottom) > max_bot) continue;
+                                ++tried;
+                                double dh_p = 0.0;
+                                int32_t dc_p = 0;
+                                // Note: w is Top, c is Bottom!
+                                const double pair_obj = evalPairSwap(w, c, cw, dh_p, dc_p);
+                                if (pair_obj < best_step_obj) {
+                                    best_step_obj = pair_obj;
+                                    best_w = w;
+                                    best_comp = c;
+                                    best_fi = fi;
+                                }
+                            }
+                        }
+                    }
+
+                    // Stop burst if no legal move or uphill penalty is excessive
+                    if (best_w < 0 || best_step_obj > 2500.0) break;
+
+                    // Remove best_w from frontier
+                    frontier[best_fi] = frontier.back();
+                    frontier.pop_back();
+                    lock_stamp[best_w] = burst_id;
+
+                    if (best_comp < 0) {
+                        applySingleFlip(best_w, best_dh1, best_dc1);
+                        flip_stack.push_back(FlipRecord{best_w, best_dh1, best_dc1});
+                    } else {
+                        lock_stamp[best_comp] = burst_id;
+                        double dh1 = 0.0, db1 = 0.0;
+                        int32_t dc1 = 0;
+                        evalSingleFlip(best_w, cw, dh1, dc1, db1);
+                        applySingleFlip(best_w, dh1, dc1);
+                        flip_stack.push_back(FlipRecord{best_w, dh1, dc1});
+
+                        double dh2 = 0.0, db2 = 0.0;
+                        int32_t dc2 = 0;
+                        evalSingleFlip(best_comp, cw, dh2, dc2, db2);
+                        applySingleFlip(best_comp, dh2, dc2);
+                        flip_stack.push_back(FlipRecord{best_comp, dh2, dc2});
+                    }
+
+                    addNeighborsToFrontier(best_w, burst_id);
+                    cum_obj += best_step_obj;
+                    step_end[step] = flip_stack.size();
+
+                    if (cum_obj < best_cum_obj) {
+                        best_cum_obj = cum_obj;
+                        best_step = step;
+                    }
+                    // Early stop if cumulative deficit is too deep to recover
+                    if (cum_obj - best_cum_obj > 4000.0) break;
+                }
+
+                // Roll back trailing non-improving steps [best_step + 1 .. actual_steps]
+                const size_t target_sz = step_end[best_step];
+                while (flip_stack.size() > target_sz) {
+                    const int32_t cid = flip_stack.back().cid;
+                    flip_stack.pop_back();
+                    double dh = 0.0, db = 0.0;
+                    int32_t dc = 0;
+                    evalSingleFlip(cid, cw, dh, dc, db);
+                    applySingleFlip(cid, dh, dc);
+                }
+                if (best_step > 0) ++committed_bursts;
+            }
+            if (committed_bursts == 0) break;
+        }
     }
 
     if (params.verbose) {
