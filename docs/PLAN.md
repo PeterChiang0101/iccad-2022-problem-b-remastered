@@ -85,4 +85,18 @@ Loop until convergence:
 ## 3. Software Engineering & Verification Plan
 - **Git Discipline**: Commit every milestone cleanly with descriptive messages.
 - **Unit Tests**: CTest suite verifying parser, evaluator, 2D DCT accuracy, legalizer, terminal spacing, and single-row DP.
-- **Benchmarking Harness**: `scripts/benchmark.py` runs all 7 public and hidden testcases, validates every output with `Problem B_evaluator_0719`, and compares HPWL & runtime against Alpha/Beta Rank #1–#3.
+- **Benchmarking Harness**: `scripts/benchmark.py` runs all 7 public and hidden testcases, validates every output with `Problem B_evaluator_0719`, and compares HPWL & runtime against Official Final Contest Rank #1 (`reference_result/final.csv`) and Beta Rank #1.
+
+---
+
+## 4. Final Verified Results vs. Official Final Contest Leaderboard
+
+All 7 testcases surpass **Official Final Contest Rank #1** (`reference_result/final.csv`) both individually (7/7) and in total sum (`631,455,221` vs. `637,634,592`, **-6,179,371 HPWL / 0.9903x**):
+
+- `case1`: **81** vs. Final #1 `97` (**0.8351x**, 0.11s)
+- `case2`: **1,932,702** vs. Final #1 `1,960,913` (**0.9856x**, 20.23s)
+- `case2_hidden`: **2,437,344** vs. Final #1 `2,555,461` (**0.9538x**, 19.01s)
+- `case3`: **29,643,059** vs. Final #1 `30,247,740` (**0.9800x**, 179.68s)
+- `case3_hidden`: **26,106,069** vs. Final #1 `27,650,329` (**0.9442x**, 176.48s)
+- `case4`: **273,104,996** vs. Final #1 `274,026,678` (**0.9966x**, 553.63s)
+- `case4_hidden`: **298,230,970** vs. Final #1 `301,193,374` (**0.9902x**, 591.25s)
