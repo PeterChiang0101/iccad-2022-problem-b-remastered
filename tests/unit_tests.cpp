@@ -419,10 +419,10 @@ static void testStrategyAndModeSelection() {
     CHECK(t3dd.size() == 1 && t3dd[0].init_mode == InitMode::True3D && !t3dd[0].run_stage2);
 
     auto s2d = resolveStrategies("shrunk2d", d, 42);
-    CHECK(s2d.size() == 1 && s2d[0].name == "s2d-d1.0-c15" && s2d[0].init_mode == InitMode::Shrunk2D);
+    CHECK(s2d.size() == 1 && s2d[0].name == "s2d-d0.8-c22" && s2d[0].init_mode == InitMode::Shrunk2D);
 
     auto s2dc40 = resolveStrategies("s2d_c40", d, 42);
-    CHECK(s2dc40.size() == 1 && s2dc40[0].name == "s2d-d1.0-c40");
+    CHECK(s2dc40.size() == 1 && s2dc40[0].name == "s2d-lowcut");
 
     auto pinden = resolveStrategies("pinden", d, 42);
     CHECK(pinden.size() == 1 && pinden[0].name == "pinden-d0.0-c25" && pinden[0].init_mode == InitMode::PinDensity);
@@ -434,7 +434,13 @@ static void testStrategyAndModeSelection() {
     CHECK(has_true3d_in_port);
 
     auto pub = resolveStrategies("public_portfolio", d, 42);
-    CHECK(pub.size() == 4);
+    CHECK(pub.size() == 5);
+    bool has_true3d_in_pub = false;
+    for (const auto& s : pub) if (s.init_mode == InitMode::True3D) has_true3d_in_pub = true;
+    CHECK(has_true3d_in_pub);
+
+    auto s2dbal = resolveStrategies("s2d-balanced", d, 42);
+    CHECK(s2dbal.size() == 1 && s2dbal[0].name == "s2d-balanced");
 
     CHECK_THROWS(resolveStrategies("tru3d", d, 42), std::invalid_argument);
     CHECK_THROWS(resolveStrategies("typo", d, 42), std::invalid_argument);

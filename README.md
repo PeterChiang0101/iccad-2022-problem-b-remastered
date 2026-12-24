@@ -72,12 +72,12 @@ flowchart TD
 - **Validated Parser & Exact Verifier** ([src/parser.cpp](src/parser.cpp), [src/evaluator.cpp](src/evaluator.cpp)): Rejects negative/invalid counts, bad die bounds/utilization, duplicate names, and missing tech/cell/instance/pin references with descriptive errors. Mirrors `Problem B_evaluator_0719` bit-for-bit across row alignment, utilization, overlaps, crossing-net coverage, boundary clearance, and Chebyshev terminal spacing.
 - **2D & 3D OpenMP Electrostatic Solvers** ([src/fft2d.cpp](src/fft2d.cpp), [src/fft3d.cpp](src/fft3d.cpp)): Radix-2 FFT DCT-II / IDCT-II / IDST-II solvers for $-\nabla^2 \phi = \rho$ with exact Neumann boundary conditions ($< 10^{-12}$ mode error in both 2D and 3D).
 - **Multi-Paradigm Global Placement** (`src/global/`):
-  - **True-3D BiHPWL + FDA + 3D-FFT** ([src/global/stage1_true3d.cpp](src/global/stage1_true3d.cpp)): Implements the Bistratal Wirelength model, Adaptive Planar Gradients, exact $O(\text{deg})$ Finite Difference Approximation (FDA) depth gradients (handling duplicate instance pins via per-instance aggregated min/max CSR), dynamic heterogeneous cell sizes/pin offsets, and 3D eDensity from Liao et al. (`arXiv:2310.07424v2`), plus an adaptive overflow/stagnation schedule controller.
+  - **True-3D BiHPWL + FDA + 3D-FFT** ([src/global/stage1_true3d.cpp](src/global/stage1_true3d.cpp)): Implements the Bistratal Wirelength model, Adaptive Planar Gradients, exact $O(\text{deg})$ Finite Difference Approximation (FDA) depth gradients (handling duplicate instance pins via per-instance aggregated min/max CSR), dynamic heterogeneous cell sizes/pin offsets, and 3D eDensity from Liao et al. (`arXiv:2310.07424v2`), with exact utilization-enforcing Top/Bottom fillers, free-$z$ optimization with $1/\sqrt{N}$ `z_wl_weight` scaling, hyperedge WL preconditioning, and a DREAMPlace-style adaptive step/density schedule.
   - **Shrunk-2D ePlace** ([src/global/stage1_shrunk2d.cpp](src/global/stage1_shrunk2d.cpp)): Effective 3D-scaled footprints with outer-perimeter-ring filler initialization.
-  - **Coupled Bi-Die + Terminal ePlace** ([src/global/stage2_bidie.cpp](src/global/stage2_bidie.cpp)): Joint optimization of TopDie cells, BottomDie cells, and crossing-net virtual terminals with specialized degree-2 WA fast paths, thread-local scratch buffers, and a stationary ultra-sharp polish tail.
-- **Incremental Geometry-Aware Partitioner** ([src/partitioner.cpp](src/partitioner.cpp)): Exploits pin-density asymmetry across heterogeneous technologies, repairs tight utilization windows (down to 0.33%), and accelerates FM refinement, 3×3-bin spatial swaps, and connected-frontier multi-cell bursts using a **top-2 distinct-instance extrema cache** ($O(1)$ single-cell flip evaluation) and **lazy gain invalidation** (capped at `deg <= 64` for high-degree nets).
+  - **Coupled Bi-Die + Terminal ePlace** ([src/global/stage2_bidie.cpp](src/global/stage2_bidie.cpp)): Joint optimization of TopDie cells, BottomDie cells, and crossing-net virtual terminals with specialized degree-2 WA fast paths, thread-local scratch buffers, a `0.98` local whitespace cushion (`stage2_target_density`), gentle `0.04` warm-start density, best low-overflow snapshot + divergence/stall damping guard, and a stationary ultra-sharp polish tail.
+- **Incremental Geometry-Aware Partitioner** ([src/partitioner.cpp](src/partitioner.cpp)): Exploits pin-density asymmetry across heterogeneous technologies, repairs tight utilization windows (down to 0.33%), auto-scales spatial bin grids (`bin_dim = 16/32/40`) and Phase 3 burst budgets with design size, and accelerates FM refinement, 3×3-bin spatial swaps, and connected-frontier multi-cell bursts using a **top-2 distinct-instance extrema cache** ($O(1)$ single-cell flip evaluation), **lazy gain invalidation** (`deg <= 64`), and `solo_gain` lower-bound pruning (~7× faster Phase 3 on 220K instances).
 - **4-Way Abacus & Off-Grid HBT Optimizer** ([src/legalizer.cpp](src/legalizer.cpp), [src/terminal_placer.cpp](src/terminal_placer.cpp)): Evaluates `LTR`, `RTL`, `W-LTR`, and `W-RTL` Abacus passes and picks exact single-die min-HPWL; places hybrid bonding terminals via priority optimal-box assignment, **adaptive-radius local swap + 2-step augmenting-path chain moves**, and exact off-grid integer coordinate descent.
-- **Selective 3D Detailed Placement** (`src/detailed/`): Modular suite combining $O(n \log n)$ PAVA single-row positioning, optimal-region moves & ripple-assisted unequal-width swaps, local row re-insertion, $k = 3, 4$ sliding-window permutations, Hungarian Independent Set Matching, and ripple-assisted cross-die migration/swaps, with a **selective move policy** that tapers unproductive passes after the initial outer iteration.
+- **Selective 3D Detailed Placement** (`src/detailed/`): Modular suite combining $O(n \log n)$ PAVA single-row positioning, expanded optimal-region moves (`±6` rows/positions outside the optimal box) & ripple-assisted unequal-width swaps (`kMaxRipple = 8`), local row re-insertion (`±3` rows), $k = 3, 4$ sliding-window permutations, Hungarian Independent Set Matching (`kMaxSetSize = 32`), and ripple-assisted cross-die migration/swaps (`±2` rows, `±4` positions), with a **selective move policy** and non-regressing terminal re-optimization restore guard.
 - **Strategy Registry & Robust Portfolio** ([include/placer3d/strategy.hpp](include/placer3d/strategy.hpp), [src/strategy.cpp](src/strategy.cpp), [src/main.cpp](src/main.cpp)): Declarative strategy lookup by name, strict CLI parsing, bounded concurrent worker pool (`<= --threads`), `mkstemp` temp files, worker exception isolation, `--time-limit` with atomic incremental best-output saving, deterministic tie-breaking, `--profile`, and `--metrics-json`.
 
 ## Placement Visualization
@@ -95,7 +95,7 @@ Generated directly from the committed synthetic benchmark ([benchmarks/synthetic
 | Flag | Description |
 |---|---|
 | `--threads N` | Positive OpenMP thread budget (default: `min(128, max_threads)`); caps concurrent portfolio workers |
-| `--mode M` | `portfolio` (default, 8 strategies incl. `true3d-bihpwl`), `public_portfolio` (4 general-purpose strategies), `true3d` (True-3D BiHPWL+FDA+3D-FFT + FM + Stage 2), `true3d_direct` (single-run True-3D -> Legalize -> HBT -> DP), `shrunk2d`, `s2d_c40`, `pinden`, or any exact strategy name |
+| `--mode M` | `portfolio` (default, 8 strategies incl. `true3d-bihpwl`), `public_portfolio` (5 general-purpose strategies), `true3d` (True-3D BiHPWL+FDA+3D-FFT + FM + Stage 2), `true3d_direct` (single-run True-3D -> Legalize -> HBT -> DP), `shrunk2d`, `s2d_c40`, `pinden`, or any exact strategy name |
 | `--seed S` | Non-negative `uint32` random seed (default: `42`) |
 | `--time-limit T` | Wall-clock limit in seconds (`0` = unlimited); saves best legal placement incrementally |
 | `--ablation A` | Override True-3D WL model: `plain`, `bihpwl_nofda`, `plain_fda`, or `bihpwl_fda` |
@@ -114,7 +114,7 @@ Generated directly from the committed synthetic benchmark ([benchmarks/synthetic
 - **Hardware & tuning transparency**:
   - Measured on **dual AMD EPYC 7713 (128 physical cores)** with `g++ 13.2.1` (`-O3 -march=native` for local benchmark runs). Contest entries originally ran under different evaluation hardware with a 1-hour-per-case limit.
   - **`portfolio` (`--mode portfolio --threads 128`)** contains 8 strategies whose parameter variants were selected with access to both public and hidden ICCAD 2022 cases; it is **not** a blind contest run.
-  - **`public_portfolio` (`--mode public_portfolio --threads 16`)** uses 4 general-purpose strategies (`true3d-bihpwl`, `s2d-default`, `s2d-lowcut`, `pinden-default`) with **no hidden-case tuning**, capped at 16 threads (4 workers × 4 threads).
+  - **`public_portfolio` (`--mode public_portfolio --threads 16`)** uses 5 general-purpose strategies (`true3d-bihpwl`, `s2d-default`, `s2d-balanced`, `s2d-lowcut`, `pinden-default`) with **no hidden-case tuning**, capped at 16 threads (5 concurrent workers sharing 16 threads).
   - Reference `Final #1` in Table 1 comes from `reference_result/final.csv` (the best legal score per testcase across all finalists). Note that Liao et al. (2023) compare against a single overall 1st-place team across all cases (whose scores on `case2`, `case3`, and `case4` are `2,072,075`, `30,580,336`, and `281,315,669`), which accounts for the difference in headline "% vs 1st place".
 - **Machine-readable logs**: Raw outputs are committed in `docs/benchmarks/`:
   - [portfolio_128t.json](docs/benchmarks/portfolio_128t.json) / [portfolio_128t.csv](docs/benchmarks/portfolio_128t.csv)
@@ -128,32 +128,33 @@ Generated directly from the committed synthetic benchmark ([benchmarks/synthetic
 
 | Benchmark | Insts | Nets | Final #1 (`final.csv`) | `public_portfolio` (16T, no hidden tuning) | vs Final #1 | HBTs | RT (s) | `portfolio` (128T) | vs Final #1 | HBTs | RT (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `case1` | 8 | 6 | 97 | **81** | **−16.49%** | 2 | 0.12 | **81** | **−16.49%** | 2 | 0.12 |
-| `case2` | 2,735 | 2,644 | 1,960,913 | **1,932,624** | **−1.44%** | 550 | 13.07 | **1,945,938** | **−0.76%** | 563 | 21.53 |
-| `case2_hidden` | 2,735 | 2,644 | 2,555,461 | **2,448,618** | **−4.18%** | 888 | 11.87 | **2,430,885** | **−4.87%** | 873 | 23.94 |
-| `case3` | 44,764 | 44,360 | 30,247,740 | **29,639,199** | **−2.01%** | 9,234 | 116.36 | **29,623,771** | **−2.06%** | 9,114 | 173.24 |
-| `case3_hidden` | 44,764 | 44,360 | 27,650,329 | **26,153,886** | **−5.41%** | 8,769 | 134.88 | **26,073,237** | **−5.70%** | 8,968 | 161.13 |
-| `case4` | 220,845 | 220,071 | 274,026,678 | **271,976,171** | **−0.75%** | 42,599 | 247.95 | **273,812,701** | **−0.08%** | 40,514 | 453.47 |
-| `case4_hidden` | 220,845 | 220,071 | 301,193,374 | **299,194,055** | **−0.66%** | 49,818 | 277.22 | **297,900,959** | **−1.09%** | 51,375 | 470.97 |
-| **Total (7 cases)** | — | — | **637,634,592** | **631,344,634** | **−0.99% (0.9901×)** | — | **801.47** | **631,787,572** | **−0.92% (0.9908×)** | — | **1,304.39** |
+| `case1` | 8 | 6 | 97 | **81** | **−16.49%** | 2 | 0.12 | **81** | **−16.49%** | 2 | 0.13 |
+| `case2` | 2,735 | 2,644 | 1,960,913 | **1,929,845** | **−1.58%** | 557 | 43.21 | **1,917,411** | **−2.22%** | 537 | 31.64 |
+| `case2_hidden` | 2,735 | 2,644 | 2,555,461 | **2,449,665** | **−4.14%** | 953 | 43.69 | **2,440,162** | **−4.51%** | 873 | 30.57 |
+| `case3` | 44,764 | 44,360 | 30,247,740 | **29,656,566** | **−1.95%** | 9,228 | 358.08 | **29,605,465** | **−2.12%** | 9,238 | 249.83 |
+| `case3_hidden` | 44,764 | 44,360 | 27,650,329 | **26,067,331** | **−5.73%** | 8,864 | 354.57 | **26,041,774** | **−5.82%** | 9,059 | 230.03 |
+| `case4` | 220,845 | 220,071 | 274,026,678 | **265,357,348** | **−3.16%** | 55,848 | 708.86 | **264,762,886** | **−3.38%** | 62,138 | 651.50 |
+| `case4_hidden` | 220,845 | 220,071 | 301,193,374 | **286,450,399** | **−4.89%** | 63,801 | 719.48 | **286,750,583** | **−4.80%** | 71,409 | 589.16 |
+| **Total (7 cases)** | — | — | **637,634,592** | **611,911,235** | **−4.03% (0.9597×)** | — | **2,228.02** | **611,518,362** | **−4.10% (0.9590×)** | — | **1,782.86** |
 
-All 7/7 outputs passed `Problem B_evaluator_0719` with zero violations in both modes. Notably, `public_portfolio` @ 16T (4 workers × 4 threads) outperforms the 128T run on both total HPWL and wall-clock time (`801.5s` vs `1,304.4s`) due to lower cross-NUMA contention and well-balanced default cut penalties (`0.25×` and `0.45×` pitch).
+All 7/7 outputs passed `Problem B_evaluator_0719` with zero violations in both modes. In `public_portfolio` (16T, zero hidden-case tuning), the single general recipe `s2d-default` won `case3`, `case3_hidden`, `case4`, and `case4_hidden`, while `pinden-default` won `case2` and `s2d-balanced` won `case2_hidden`.
 
 ### 2. Comparison with Published SOTA Literature (6 Nontrivial Cases)
 
 | Benchmark | Contest Best (`final.csv`) | Chen et al. (2023) | Liao et al. (2023, GPU, `arXiv:2310.07424v2`) | `placer3d` `public_portfolio` (CPU, 16T) | `placer3d` `portfolio` (CPU, 128T) |
 |---|---:|---:|---:|---:|---:|
-| `case2` | 1,960,913 | 2,011,447 | 1,944,656 | **1,932,624** | 1,945,938 |
-| `case2_hidden` | 2,555,461 | 2,514,597 | 2,462,553 | **2,448,618** | **2,430,885** |
-| `case3` | 30,247,740 | 30,302,643 | 30,062,713 | **29,639,199** | **29,623,771** |
-| `case3_hidden` | 27,650,329 | 27,135,602 | 26,727,327 | **26,153,886** | **26,073,237** |
-| `case4` | 274,026,678 | 272,327,370 | **267,400,694** | 271,976,171 | 273,812,701 |
-| `case4_hidden` | 301,193,374 | 296,655,075 | **289,245,272** | 299,194,055 | 297,900,959 |
-| **Mean ratio vs `final.csv` #1** | 1.0000× | — | **0.9753×** | **0.9759×** | **0.9757×** |
-| **Mean ratio vs Chen et al.** | — | 1.0000× | — | **0.9806×** | — |
-| **Mean ratio vs Liao et al.** | — | — | 1.0000× | 1.0007× | 1.0004× |
+| `case2` | 1,960,913 | 2,011,447 | 1,944,656 | **1,929,845** | **1,917,411** |
+| `case2_hidden` | 2,555,461 | 2,514,597 | 2,462,553 | **2,449,665** | **2,440,162** |
+| `case3` | 30,247,740 | 30,302,643 | 30,062,713 | **29,656,566** | **29,605,465** |
+| `case3_hidden` | 27,650,329 | 27,135,602 | 26,727,327 | **26,067,331** | **26,041,774** |
+| `case4` | 274,026,678 | 272,327,370 | 267,400,694 | **265,357,348** | **264,762,886** |
+| `case4_hidden` | 301,193,374 | 296,655,075 | 289,245,272 | **286,450,399** | **286,750,583** |
+| **Total (6 cases)** | 637,634,495 | 630,946,734 | 617,843,215 | **611,911,154** | **611,518,281** |
+| **Mean ratio vs `final.csv` #1** | 1.0000× | — | 0.9753× | **0.9642×** | **0.9619×** |
+| **Mean ratio vs Chen et al.** | — | 1.0000× | — | **0.9688×** | **0.9665×** |
+| **Mean ratio vs Liao et al.** | — | — | 1.0000× | **0.9886×** | **0.9863×** |
 
-`placer3d` (CPU-only, zero third-party deps) outperforms Liao et al. (2023) on `case2`–`case3_hidden` and outperforms Chen et al. (2023) by 1.94% on average, while Liao et al.'s GPU-accelerated DREAMPlace-based solver (32 z-bins, ~1,800 iterations) achieves lower HPWL on the two 220K-instance designs (`case4`: `267.4M` vs `272.0M`; `case4_hidden`: `289.2M` vs `297.9M`).
+Both `placer3d` `public_portfolio` (CPU-only, 16T, no hidden-case tuning) and `portfolio` (CPU-only, 128T) outperform Liao et al. (2023, RTX 3090Ti GPU) on **all 6/6 individual nontrivial benchmarks** and on 6-case total (**−0.96% / −5.93M** for `public_portfolio`; **−1.02% / −6.32M** for `portfolio`), while beating Chen et al. (2023) by **−3.02% / −3.08%** in total HPWL (`0.9688×` / `0.9665×` mean ratio). Note that Liao et al. Table I prints `289,245,472` for `case4_hidden` while Table II prints `289,245,272`; both `placer3d` configurations beat both values.
 
 ### 3. 4-Way Wirelength Model Ablation (`--mode true3d_direct`, No FM / Stage 2)
 

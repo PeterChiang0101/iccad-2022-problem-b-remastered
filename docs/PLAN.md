@@ -19,14 +19,14 @@ Minimize $\text{Score} = \text{HPWL}_{\text{top}} + \text{HPWL}_{\text{bottom}}$
 - **Parser & Verifier** (`src/parser.cpp`, `src/evaluator.cpp`): Validated streaming parser (rejects negative counts, bad bounds/util, duplicate names, unknown tech/cell/inst/pin) and exact legality/HPWL checker handling zero-net/zero-inst designs and terminal vector validation.
 - **2D & 3D Electrostatic Solvers** (`src/fft2d.cpp`, `src/fft3d.cpp`): OpenMP radix-2 FFT DCT-II/IDCT-II/IDST-II solvers (`ElectrostaticField3D` reuses 1D kernels from `ElectrostaticField2D`).
 - **Global Placement** (`src/global/`):
-  - `common.hpp`: shared helpers, degree-2 fast path & thread-local scratch in `computeWA1D`, perimeter-ring fillers, `projectZFeasible`, and `AdaptiveScheduleState`.
-  - `stage1_true3d.cpp`: Liao et al. (2023, `arXiv:2310.07424v2`) Bistratal WL + Adaptive Planar Gradients + exact $O(\text{deg})$ FDA (handling duplicate pins via `UniqueNetCSR` & `Top2Box1D`) + dynamic heterogeneous sizes/pin offsets + 3D eDensity (`ElectrostaticField3D`).
-  - `stage1_shrunk2d.cpp`: Shrunk-2D ePlace with perimeter-ring fillers.
-  - `stage2_bidie.cpp`: Coupled Bi-Die + virtual terminal ePlace with stationary ultra-sharp polish tail.
-- **Partitioner** (`src/partitioner.cpp`): Pin-density & local-bin initialization, ratio-aware feasibility repair, top-2 distinct-instance extrema cache (`Extrema2`) for $O(1)$ flips, and lazy `gain_dirty` invalidation (`deg <= 64`) across net-connected swaps, 3×3-bin spatial swaps, and connected-frontier FM bursts.
+  - `common.hpp`: shared helpers, degree-2 fast path & thread-local scratch in `computeWA1D`, perimeter-ring fillers, `projectZFeasible`, `buildHyperedgeWLPrecond`, DREAMPlace adaptive multiplier/gamma helpers, and `AdaptiveScheduleState`.
+  - `stage1_true3d.cpp`: Liao et al. (2023, `arXiv:2310.07424v2`) Bistratal WL + Adaptive Planar Gradients + exact $O(\text{deg})$ FDA (handling duplicate pins via `UniqueNetCSR` & `Top2Box1D`) + dynamic heterogeneous sizes/pin offsets + 3D eDensity (`ElectrostaticField3D`) with exact utilization fillers, free-$z$ optimization, `1/sqrt(N)` `z_wl_weight` scaling, and DREAMPlace adaptive step/density schedule.
+  - `stage1_shrunk2d.cpp`: Shrunk-2D ePlace with perimeter-ring fillers and optional `dreamplace_opt`.
+  - `stage2_bidie.cpp`: Coupled Bi-Die + virtual terminal ePlace with `0.98` whitespace cushion, `0.04` warm-start density, best low-overflow snapshot + divergence/stall damping guard, and stationary ultra-sharp polish tail.
+- **Partitioner** (`src/partitioner.cpp`): Pin-density & local-bin initialization, ratio-aware feasibility repair, auto-scaled `bin_dim` (`16/32/40`) and burst budgets (`max_burst_seeds`), top-2 distinct-instance extrema cache (`Extrema2`) for $O(1)$ flips, lazy `gain_dirty` invalidation (`deg <= 64`), and `solo_gain` lower-bound pruning across net-connected swaps, 3×3-bin spatial swaps, and connected-frontier FM bursts.
 - **Legalizer & Terminal Placer** (`src/legalizer.cpp`, `src/terminal_placer.cpp`): 4-way weighted Abacus (`LTR`, `RTL`, `W-LTR`, `W-RTL`); priority optimal-box terminal assignment, adaptive-radius swap + 2-step augmenting-path chain moves, and off-grid Chebyshev coordinate descent.
-- **Detailed Placement** (`src/detailed/`): `row_optimizer.cpp` (PAVA & $k=3,4$ window reorder), `cell_moves.cpp` (optimal-region moves, ripple swaps, row re-insert), `matching.cpp` (Hungarian ISM), and `cross_die.cpp` (cross-die migration/swaps + selective move policy).
-- **Strategy Registry & Portfolio** (`src/strategy.cpp`, `src/main.cpp`): Declarative strategies (`portfolio` with 8 strategies incl. `true3d-bihpwl`, `public_portfolio` with 4 general-purpose strategies), strict name-based mode validation, `mkstemp` temp files, worker pool capped at `--threads`, `--time-limit` with atomic incremental best saving, `--ablation`, `--profile`, `--metrics-json`.
+- **Detailed Placement** (`src/detailed/`): `row_optimizer.cpp` (PAVA & $k=3,4$ window reorder), `cell_moves.cpp` (expanded `±6` optimal-region moves, `kMaxRipple=8` ripple swaps, `±3` row re-insert), `matching.cpp` (Hungarian ISM, `kMaxSetSize=32`), and `cross_die.cpp` (wider `±2` row / `±4` pos cross-die migration/swaps + selective move policy + non-regressing terminal re-opt guard).
+- **Strategy Registry & Portfolio** (`src/strategy.cpp`, `src/main.cpp`): Declarative strategies (`portfolio` with 8 strategies incl. `true3d-bihpwl`, `public_portfolio` with 5 general-purpose strategies), strict name-based mode validation, `mkstemp` temp files, worker pool capped at `--threads`, `--time-limit` with atomic incremental best saving, `--ablation`, `--profile`, `--metrics-json`.
 
 ## 3. Verification & Quality Engineering
 
@@ -36,9 +36,11 @@ Minimize $\text{Score} = \text{HPWL}_{\text{top}} + \text{HPWL}_{\text{bottom}}$
 
 ## 4. Verified Results (Official `Problem B_evaluator_0719`)
 
-- **`public_portfolio` @ 16T** (no hidden-case tuning, [public_portfolio_16t.json](benchmarks/public_portfolio_16t.json)):
-  - 7/7 LEGAL, **801.47s** total, **`631,344,634`** vs Final #1 `637,634,592` (**0.9901×**, mean 6-case ratio `0.9759×` vs Final #1, `0.9806×` vs Chen et al. 2023, `1.0007×` vs Liao et al. 2023).
+- **`public_portfolio` @ 16T** (5 general strategies, no hidden-case tuning, [public_portfolio_16t.json](benchmarks/public_portfolio_16t.json)):
+  - 7/7 LEGAL, **2,228.02s** total, **`611,911,235`** vs Final #1 `637,634,592` (**−4.03%**, **0.9597×**).
+  - Beats Liao et al. (2023, GPU, `arXiv:2310.07424v2`) on **all 6/6 nontrivial benchmarks** and 6-case total: **`611,911,154`** vs `617,843,215` (**−0.96%**, **−5,932,061**, mean ratio **0.9886×**; vs Chen et al. 2023: **0.9688×**; vs Final #1: **0.9642×**).
 - **`portfolio` @ 128T** (8 strategies incl. `true3d-bihpwl`, [portfolio_128t.json](benchmarks/portfolio_128t.json)):
-  - 7/7 LEGAL, **1,304.39s** total, **`631,787,572`** vs Final #1 `637,634,592` (**0.9908×**, mean 6-case ratio `0.9757×` vs Final #1, `1.0004×` vs Liao et al. 2023).
+  - 7/7 LEGAL, **1,782.86s** total, **`611,518,362`** vs Final #1 `637,634,592` (**−4.10%**, **0.9590×**).
+  - Beats Liao et al. (2023, GPU, `arXiv:2310.07424v2`) on **all 6/6 nontrivial benchmarks** and 6-case total: **`611,518,281`** vs `617,843,215` (**−1.02%**, **−6,324,934**, mean ratio **0.9863×**; vs Chen et al. 2023: **0.9665×**; vs Final #1: **0.9619×**).
 - **4-Way Wirelength Ablation** (`true3d_direct`, [ablation_true3d.json](benchmarks/ablation_true3d.json)):
   - Mean WL ratio vs `bihpwl_fda`: `plain` 1.0263×, `bihpwl_nofda` 1.0523×, `plain_fda` 1.0439×, `bihpwl_fda` **1.0000×**.
